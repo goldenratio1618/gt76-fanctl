@@ -185,6 +185,24 @@ class FanctldTest(unittest.TestCase):
         self.assertEqual(self.sysint("devices/system/cpu/cpu0/cpufreq/scaling_max_freq"), 5300000)
         self.assertEqual(self.c.handle({"cmd": "restore", "which": "defaults"})["live"]["max_clock_mhz"], 4100)
 
+    def test_named_modes(self):
+        self.c.handle({"cmd": "apply", "settings": {"max_clock_mhz": 3700, "pl1_w": 115,
+                                                    "cpu_curve": [20, 40, 50, 50, 50, 50, 50]}})
+        travel = dict(self.c.live)
+        st = self.c.handle({"cmd": "save_mode", "name": " travel "})
+        self.assertEqual(st["modes"], {"travel": travel})
+        self.assertEqual(self.m.Controller().modes, {"travel": travel})  # persisted
+        self.c.handle({"cmd": "restore", "which": "factory"})
+        st = self.c.handle({"cmd": "load_mode", "name": "travel"})
+        self.assertEqual(st["live"], travel)
+        self.assertEqual(self.sysint("devices/system/cpu/cpu0/cpufreq/scaling_max_freq"), 3700000)
+        for bad in ({"cmd": "load_mode", "name": "home"}, {"cmd": "save_mode", "name": " "},
+                    {"cmd": "delete_mode"}):
+            with self.assertRaises(ValueError, msg=bad):
+                self.c.handle(bad)
+        self.assertEqual(self.c.handle({"cmd": "delete_mode", "name": "travel"})["modes"], {})
+        self.assertEqual(self.m.Controller().modes, {})
+
     def test_status_readings(self):
         hw = self.c.handle({"cmd": "status"})["hw"]
         self.assertEqual((hw["cpu_temp"], hw["gpu_temp"]), (45, 47))

@@ -14,6 +14,9 @@ affiliated with MSI.
 - **Live readings**: CPU and GPU temperature, fan RPM and fan level, average clock, and CPU package power.
 - **Restore factory / Restore my defaults / Save current as my defaults**. Defaults are applied at
   every boot.
+- **Named modes** (e.g. a quieter "travel" mode): save the current settings under a name, then load
+  or delete them from the **Mode** row. They're kept in `/etc/gt76-fanctl/modes.json`; loading a
+  mode doesn't change your boot defaults.
 
 > **Only for this exact hardware.** The service refuses to write to the embedded controller (EC)
 > unless the EC firmware is `17H3EMS1.102` and the fan-curve tables are where expected. Writing

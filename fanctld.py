@@ -7,6 +7,9 @@ Clients (the GUI) talk to it over a Unix socket, one JSON object per line:
   {"cmd": "apply", "settings": {...partial settings...}}
   {"cmd": "restore", "which": "factory" | "defaults"}
   {"cmd": "save_defaults"}
+  {"cmd": "save_mode", "name": "travel"}     (saves the live settings under a name)
+  {"cmd": "load_mode", "name": "travel"}
+  {"cmd": "delete_mode", "name": "travel"}
   {"cmd": "lights", "lights": {"name", "stops", "sides", "brightness"}}   (saved; null = leave alone)
 Every hardware write is validated here. A background loop re-applies the requested
 settings if anything drifts (EC reset, resume from sleep, other tools), and reverts the
@@ -177,6 +180,7 @@ class Controller:
         self.lock = threading.RLock()
         self.defaults = self._load_defaults()
         self.live = copy.deepcopy(self.defaults)
+        self.modes = self._load_modes()   # name -> settings
         self.failsafe = None      # message when the thermal failsafe has overridden the fans
         self.errors = []          # problems from the last apply
         self.hot_samples = 0
@@ -201,12 +205,36 @@ class Controller:
             log.error("ignoring unreadable defaults.json: %s", e)
             return copy.deepcopy(INITIAL_DEFAULTS)
 
-    def _save_defaults(self):
+    @staticmethod
+    def _write_json(name, data):
         os.makedirs(STATE_DIR, exist_ok=True)
-        tmp = f"{STATE_DIR}/defaults.json.tmp"
+        tmp = f"{STATE_DIR}/{name}.tmp"
         with open(tmp, "w") as f:
-            json.dump(self.defaults, f, indent=2)
-        os.replace(tmp, f"{STATE_DIR}/defaults.json")
+            json.dump(data, f, indent=2)
+        os.replace(tmp, f"{STATE_DIR}/{name}")
+
+    def _load_modes(self):
+        try:
+            with open(f"{STATE_DIR}/modes.json") as f:
+                saved = json.load(f)
+        except FileNotFoundError:
+            return {}
+        except (ValueError, OSError) as e:
+            log.error("ignoring unreadable modes.json: %s", e)
+            return {}
+        modes = {}
+        for name, s in saved.items():
+            try:
+                modes[self.validate_mode_name(name)] = self.validate(s)
+            except (ValueError, KeyError, TypeError) as e:
+                log.error("ignoring invalid mode %r: %s", name, e)
+        return modes
+
+    @staticmethod
+    def validate_mode_name(name):
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 40:
+            raise ValueError("mode name must be 1..40 characters")
+        return name.strip()
 
     def _load_lights(self):
         try:
@@ -217,13 +245,6 @@ class Controller:
         except (ValueError, KeyError, TypeError, OSError) as e:
             log.error("ignoring unreadable lights.json: %s", e)
             return None
-
-    def _save_lights(self):
-        os.makedirs(STATE_DIR, exist_ok=True)
-        tmp = f"{STATE_DIR}/lights.json.tmp"
-        with open(tmp, "w") as f:
-            json.dump(self.lights, f, indent=2)
-        os.replace(tmp, f"{STATE_DIR}/lights.json")
 
     @staticmethod
     def validate_lights(l):
@@ -290,7 +311,7 @@ class Controller:
             except FileNotFoundError:
                 pass
             return
-        self._save_lights()
+        self._write_json("lights.json", self.lights)
         self.apply_lights(force=True)
         log.info("lights set to %s", self.lights["name"])
 
@@ -478,13 +499,28 @@ class Controller:
                 self.set_live(FACTORY if which == "factory" else self.defaults)
             elif cmd == "save_defaults":
                 self.defaults = copy.deepcopy(self.live)
-                self._save_defaults()
+                self._write_json("defaults.json", self.defaults)
                 log.info("saved defaults %s", json.dumps(self.defaults))
+            elif cmd in ("save_mode", "load_mode", "delete_mode"):
+                name = self.validate_mode_name(req.get("name"))
+                if cmd == "save_mode":
+                    self.modes[name] = copy.deepcopy(self.live)
+                    log.info("saved mode %r %s", name, json.dumps(self.live))
+                elif name not in self.modes:
+                    raise ValueError(f"no mode named {name!r}")
+                elif cmd == "load_mode":
+                    self.set_live(self.modes[name])
+                else:
+                    del self.modes[name]
+                    log.info("deleted mode %r", name)
+                if cmd != "load_mode":
+                    self._write_json("modes.json", self.modes)
             elif cmd == "lights":
                 self.set_lights(req["lights"])
             elif cmd != "status":
                 raise ValueError(f"unknown cmd {cmd!r}")
             return {"ok": True, "live": self.live, "defaults": self.defaults, "factory": FACTORY,
+                    "modes": self.modes,
                     "hw": self.hw_status(), "failsafe": self.failsafe, "errors": self.errors,
                     "lights": self.lights, "lights_error": self.lights_error}
 

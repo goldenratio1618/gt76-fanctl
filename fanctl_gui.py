@@ -13,9 +13,9 @@ import sys
 from PyQt6.QtCore import QRectF, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QPainter
 from PyQt6.QtWidgets import (
-    QApplication, QButtonGroup, QColorDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-    QMainWindow, QMessageBox, QPushButton, QRadioButton, QSlider, QSpinBox, QTabWidget,
-    QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QColorDialog, QComboBox, QGridLayout, QGroupBox, QHBoxLayout,
+    QInputDialog, QLabel, QMainWindow, QMessageBox, QPushButton, QRadioButton, QSlider, QSpinBox,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
 SOCKET_PATH = os.environ.get("FANCTL_SOCKET", "/run/gt76-fanctl.sock")
@@ -407,6 +407,21 @@ class Window(QMainWindow):
             b.clicked.connect(slot)
             buttons.addWidget(b)
         layout.addLayout(buttons)
+        modes = QHBoxLayout()
+        modes.addWidget(QLabel("Mode:"))
+        self.mode_combo = QComboBox()
+        self.mode_combo.setMinimumWidth(160)
+        self.mode_combo.currentTextChanged.connect(self.show_mode)
+        modes.addWidget(self.mode_combo, 1)
+        for text, slot in [("Load mode", self.load_mode), ("Save current as mode…", self.save_mode),
+                           ("Delete mode", self.delete_mode)]:
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            modes.addWidget(b)
+        layout.addLayout(modes)
+        self.mode_label = QLabel()
+        self.mode_label.setWordWrap(True)
+        layout.addWidget(self.mode_label)
         self.defaults_label = QLabel()
         self.defaults_label.setWordWrap(True)
         layout.addWidget(self.defaults_label)
@@ -482,6 +497,36 @@ class Window(QMainWindow):
                 == QMessageBox.StandardButton.Yes:
             self.send({"cmd": "save_defaults"}, "Saved as your defaults.")
 
+    def load_mode(self):
+        name = self.mode_combo.currentText()
+        if name:
+            self.send({"cmd": "load_mode", "name": name}, f"Loaded mode “{name}”.")
+
+    def save_mode(self):
+        if not self.status:
+            return
+        name, ok = QInputDialog.getText(self, "Save mode", "Save the current settings as mode:",
+                                        text=self.mode_combo.currentText())
+        name = name.strip()
+        if not ok or not name:
+            return
+        if name in self.status.get("modes", {}) and QMessageBox.question(
+                self, "Save mode", f"Replace mode “{name}”?") != QMessageBox.StandardButton.Yes:
+            return
+        if self.send({"cmd": "save_mode", "name": name}, f"Saved mode “{name}”."):
+            self.mode_combo.setCurrentText(name)
+
+    def delete_mode(self):
+        name = self.mode_combo.currentText()
+        if name and QMessageBox.question(self, "Delete mode", f"Delete mode “{name}”?") \
+                == QMessageBox.StandardButton.Yes:
+            self.send({"cmd": "delete_mode", "name": name}, f"Deleted mode “{name}”.")
+
+    def show_mode(self, name):
+        modes = (self.status or {}).get("modes", {})
+        self.mode_label.setText(f"<small>{html.escape(name)}: {self.describe(modes[name])}</small>"
+                                if name in modes else "<small>No saved modes yet.</small>" if not modes else "")
+
     # Refresh
     def refresh(self):
         try:
@@ -519,6 +564,16 @@ class Window(QMainWindow):
         r["clock"].setText(f"{avg} / {hw['max_clock_mhz'] / 1000:.1f} GHz")
         r["power"].setText(f"{hw['pkg_w']:.0f} W" if hw.get("pkg_w") is not None else "–")
         self.defaults_label.setText(f"<small>My defaults: {self.describe(st['defaults'])}</small>")
+        names = sorted(st.get("modes", {}), key=str.lower)
+        if names != [self.mode_combo.itemText(i) for i in range(self.mode_combo.count())]:
+            current = self.mode_combo.currentText()
+            self.mode_combo.blockSignals(True)
+            self.mode_combo.clear()
+            self.mode_combo.addItems(names)
+            if current in names:
+                self.mode_combo.setCurrentText(current)
+            self.mode_combo.blockSignals(False)
+        self.show_mode(self.mode_combo.currentText())
         self.lights_tab.show_status(st)
         if st.get("failsafe"):
             self.show_error(st["failsafe"])
