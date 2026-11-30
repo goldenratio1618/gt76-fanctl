@@ -308,6 +308,41 @@ class FanctldTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.c.handle({"cmd": "lights", "lights": bad})
 
+    def test_game_port_toggled_through_ufw(self):
+        rules = f"{self.root}/etc/ufw/user.rules"
+        os.makedirs(os.path.dirname(rules))
+        put(rules, "*filter\n### RULES ###\n\n### tuple ### allow tcp 3000 0.0.0.0/0 any 10.0.0.0/24 in_wlan0\n"
+                   "### END RULES ###\n")
+        calls = f"{self.root}/ufw-calls"
+        fake = f"{self.root}/ufw"
+        # Fake ufw: records its arguments and adds or removes the game rule in the rules file
+        put(fake, f"""#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+open({calls!r}, "a").write(" ".join(args) + "\\n")
+line = "### tuple ### allow tcp 3000 0.0.0.0/0 any 10.0.0.0/24 in comment=4761697265730a\\n"
+text = open({rules!r}).read()
+text = text.replace(line, "") if args[0] == "delete" else text.replace("### END", line + "### END")
+open({rules!r}, "w").write(text)
+""")
+        os.chmod(fake, 0o755)
+        self.m.UFW = fake
+        self.assertFalse(self.c.handle({"cmd": "status"})["game_port"]["open"])  # interface rule doesn't count
+        self.assertTrue(self.c.handle({"cmd": "game_port", "open": True})["game_port"]["open"])
+        self.c.handle({"cmd": "game_port", "open": True})   # already open: ufw not run again
+        self.assertFalse(self.c.handle({"cmd": "game_port", "open": False})["game_port"]["open"])
+        with open(calls) as f:
+            self.assertEqual(f.read().splitlines(), [
+                "allow proto tcp from 10.0.0.0/24 to any port 3000 comment Gairos tabletop",
+                "delete allow proto tcp from 10.0.0.0/24 to any port 3000"])
+        with self.assertRaises(ValueError):
+            self.c.handle({"cmd": "game_port", "open": "yes"})
+        self.m.UFW = f"{self.root}/missing-ufw"
+        with self.assertRaisesRegex(ValueError, "failed"):
+            self.c.handle({"cmd": "game_port", "open": True})
+        os.remove(rules)
+        self.assertIsNone(self.c.handle({"cmd": "status"})["game_port"]["open"])
+
     def test_socket_roundtrip(self):
         self.m.SOCKET_GROUP = ""
         threading.Thread(target=self.m.serve, args=(self.c,), daemon=True).start()

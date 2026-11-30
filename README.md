@@ -18,6 +18,10 @@ affiliated with MSI.
   modes are kept in `/etc/gt76-fanctl/modes.json`, the default in `/etc/gt76-fanctl/defaults.json`.
 - **Lighting**: colors for the light bars, and animated effects or static color presets for the
   per-key keyboard backlight, restored at every boot and after sleep.
+- **Firewall**: one button allows or blocks devices on the home network (`10.0.0.0/24`) reaching
+  the Gairos game server on TCP port 3000, so the server can keep running while the port stays
+  closed between games. The service adds or deletes that single ufw rule (it can't change any
+  other firewall rule); ufw keeps it through reboots.
 - Fits small screens: on a short display the tabs scroll instead of squeezing their controls.
 
 > **Only for this exact hardware.** The service refuses to write to the embedded controller (EC)

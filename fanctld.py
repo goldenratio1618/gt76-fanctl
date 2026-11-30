@@ -12,6 +12,7 @@ Two modes are built in: "factory" (read-only) and "default" (applied at every bo
 over it changes the boot settings; it can't be deleted).
   {"cmd": "lights", "lights": {"name", "stops", "sides", "brightness"}}   (saved; null = leave alone)
   {"cmd": "keyboard", "keyboard": {"preset": name} or {"name", "stops"}}   (saved; null = leave alone)
+  {"cmd": "game_port", "open": true|false}   (ufw rule letting the home subnet reach the Gairos server)
 Every hardware write is validated here. A background loop re-applies the requested
 settings if anything drifts (EC reset, resume from sleep, other tools), and reverts the
 fans to the factory curve if temperatures get dangerous while a custom curve is active.
@@ -290,6 +291,39 @@ class UsbLighting:
             except OSError as e:
                 self.error, self.sent_to = f"{self.label}: {e}", None
                 log.error(self.error)
+
+
+# --- Firewall: inbound access to the Gairos game server ------------------------------
+# Only this one fixed rule can be toggled, so socket clients get no other firewall control.
+GAME_PORT, GAME_SUBNET, GAME_RULE_COMMENT = 3000, "10.0.0.0/24", "Gairos tabletop"
+UFW = "/usr/sbin/ufw"
+UFW_RULES = SYSROOT + "/etc/ufw/user.rules"   # ufw's saved IPv4 rules, one "### tuple ###" line each
+GAME_RULE_TUPLE = f"### tuple ### allow tcp {GAME_PORT} 0.0.0.0/0 any {GAME_SUBNET} in"
+
+
+def game_port_open():
+    """True if ufw's saved rules let GAME_SUBNET reach GAME_PORT; None if the rules can't be read.
+    Reading the file is cheap enough for every status request (running ufw is not)."""
+    try:
+        with open(UFW_RULES) as f:
+            return any(line.split(" comment=")[0].rstrip() == GAME_RULE_TUPLE for line in f)
+    except OSError:
+        return None
+
+
+def set_game_port(want_open):
+    if game_port_open() == want_open:
+        return
+    rule = ["allow", "proto", "tcp", "from", GAME_SUBNET, "to", "any", "port", str(GAME_PORT)]
+    args = [*rule, "comment", GAME_RULE_COMMENT] if want_open else ["delete", *rule]
+    try:
+        r = subprocess.run([UFW, *args], capture_output=True, text=True, timeout=30)
+        output = (r.stderr or r.stdout).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        output = str(e)
+    if game_port_open() != want_open:
+        raise ValueError(f"ufw {' '.join(args)} failed: {output}")
+    log.info("game port %d %s to %s", GAME_PORT, "opened" if want_open else "closed", GAME_SUBNET)
 
 
 # --- Controller ----------------------------------------------------------------------
@@ -576,11 +610,16 @@ class Controller:
                 log.info("deleted mode %r", name)
             elif cmd in self.lighting:
                 self.lighting[cmd].set(req[cmd])
+            elif cmd == "game_port":
+                if not isinstance(req.get("open"), bool):
+                    raise ValueError("game_port needs \"open\": true or false")
+                set_game_port(req["open"])
             elif cmd != "status":
                 raise ValueError(f"unknown cmd {cmd!r}")
             resp = {"ok": True, "live": self.live, "modes": self.all_modes(), "hw": self.hw_status(),
                     "failsafe": self.failsafe, "errors": self.errors,
-                    "keyboard_presets": sorted(keyboard.PRESETS) if keyboard else []}
+                    "keyboard_presets": sorted(keyboard.PRESETS) if keyboard else [],
+                    "game_port": {"port": GAME_PORT, "subnet": GAME_SUBNET, "open": game_port_open()}}
             for key, lighting in self.lighting.items():
                 resp[key], resp[f"{key}_error"] = lighting.setting, lighting.error
             return resp

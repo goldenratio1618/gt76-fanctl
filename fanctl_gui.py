@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """GT76 Fan Control: desktop UI for gt76-fanctld (fan curves, CPU clock cap, temperatures, light bars,
-keyboard lighting).
+keyboard lighting, Gairos game-port firewall rule).
 
 Runs as the normal user; all hardware changes go through the root service's socket.
 """
@@ -443,6 +443,49 @@ class KeyboardTab(QWidget):
         self.now.setText(text)
 
 
+class FirewallTab(QWidget):
+    """Lets devices on the home network reach the Gairos game server only while a game is on."""
+
+    def __init__(self, window):
+        super().__init__()
+        self.app_window = window
+        self.open = None
+        v = QVBoxLayout(self)
+        box = QGroupBox("Gairos game server")
+        b = QVBoxLayout(box)
+        self.state = QLabel("–")
+        self.state.setWordWrap(True)
+        b.addWidget(self.state)
+        self.toggle = QPushButton()
+        self.toggle.setMinimumHeight(44)
+        self.toggle.clicked.connect(lambda: self.app_window.send(
+            {"cmd": "game_port", "open": not self.open},
+            "Game connections allowed." if not self.open else "Game connections blocked."))
+        b.addWidget(self.toggle)
+        v.addWidget(box)
+        note = QLabel("The server keeps running either way; this only decides whether other devices can "
+                      "reach it. The setting stays through reboots, so block connections again after the "
+                      "game. Many public hotspots also hand out 10.0.0.x addresses, so on those networks an "
+                      "open port is reachable by strangers.")
+        note.setWordWrap(True)
+        v.addWidget(note)
+        v.addStretch()
+
+    def show_status(self, st):
+        g = st.get("game_port") or {}
+        self.open = g.get("open")
+        where = f"port {g.get('port')} from {g.get('subnet')}"
+        if self.open is None:
+            self.state.setText(f"<span style='color:#c0392b'>Can't read the firewall rules ({where}).</span>")
+        elif self.open:
+            self.state.setText(f"<b style='color:#d35400'>Open</b>: devices on the home network can connect "
+                               f"({where}).")
+        else:
+            self.state.setText(f"<b style='color:#27ae60'>Blocked</b>: only this computer can connect ({where}).")
+        self.toggle.setEnabled(self.open is not None)
+        self.toggle.setText("Block game connections" if self.open else "Allow game connections")
+
+
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -461,6 +504,8 @@ class Window(QMainWindow):
         self.tabs.addTab(ScrollTab(self.lights_tab), "Lights")
         self.keyboard_tab = KeyboardTab(self)
         self.tabs.addTab(ScrollTab(self.keyboard_tab), "Keyboard")
+        self.firewall_tab = FirewallTab(self)
+        self.tabs.addTab(ScrollTab(self.firewall_tab), "Firewall")
 
         # Live readings: one row of "title / value" pairs
         now = QFrame()
@@ -726,6 +771,7 @@ class Window(QMainWindow):
         self.show_modes(st)
         self.lights_tab.show_status(st)
         self.keyboard_tab.show_status(st)
+        self.firewall_tab.show_status(st)
         if st.get("failsafe"):
             self.show_error(st["failsafe"])
         elif st.get("errors"):
