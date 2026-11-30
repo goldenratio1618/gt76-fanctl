@@ -1,0 +1,4 @@
+# GT76 Titan lighting: let the logged-in user drive the light bars (SteelSeries ALC 1038:1130)
+# and the keyboard backlight (SteelSeries KLC 1038:1122)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="1130", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="1122", TAG+="uaccess"

@@ -5,12 +5,13 @@ MSI GT76 Titan DT 10SGS (EC firmware 17H3EMS1.102).
 Clients (the GUI) talk to it over a Unix socket, one JSON object per line:
   {"cmd": "status"}
   {"cmd": "apply", "settings": {...partial settings...}}
-  {"cmd": "restore", "which": "factory" | "defaults"}
-  {"cmd": "save_defaults"}
-  {"cmd": "save_mode", "name": "travel"}     (saves the live settings under a name)
   {"cmd": "load_mode", "name": "travel"}
+  {"cmd": "save_mode", "name": "travel"}     (saves the live settings under a name)
   {"cmd": "delete_mode", "name": "travel"}
+Two modes are built in: "factory" (read-only) and "default" (applied at every boot; saving
+over it changes the boot settings; it can't be deleted).
   {"cmd": "lights", "lights": {"name", "stops", "sides", "brightness"}}   (saved; null = leave alone)
+  {"cmd": "keyboard", "keyboard": {"preset": name} or {"name", "stops"}}   (saved; null = leave alone)
 Every hardware write is validated here. A background loop re-applies the requested
 settings if anything drifts (EC reset, resume from sleep, other tools), and reverts the
 fans to the factory curve if temperatures get dangerous while a custom curve is active.
@@ -24,10 +25,11 @@ EVERY host read, each costing the kernel an EC query and an ACPI method call. Re
 whole 256-byte map twice a second kept ~1,000 events/s and ~40% of a CPU thread busy, so
 the service reads single registers, only the ones it needs, and shares recent readings.
 
-The light bars (a SteelSeries USB controller, see tools/lightbar.py) lose their colors during
-sleep without re-enumerating, so the service re-sends the saved colors at boot, whenever the
-controller reappears, and for a few passes after each resume (detected as a jump between
-CLOCK_BOOTTIME, which counts sleep, and CLOCK_MONOTONIC, which doesn't).
+The light bars and the keyboard backlight are two SteelSeries USB controllers (see
+tools/lightbar.py and tools/keyboard.py). The light bars lose their colors during sleep without
+re-enumerating, so the service re-sends each saved setting at boot, whenever its controller
+reappears, and for a few passes after each resume (detected as a jump between CLOCK_BOOTTIME,
+which counts sleep, and CLOCK_MONOTONIC, which doesn't).
 """
 import copy
 import grp
@@ -84,6 +86,7 @@ FACTORY = {
 # there (a noise safety net that normally never binds), PL2 far above real draw
 # (a PL2 near actual draw makes the clock oscillate), factory fan curve.
 INITIAL_DEFAULTS = dict(FACTORY, max_clock_mhz=3900, pl1_w=135, pl1_window_s=10)
+FACTORY_MODE, DEFAULT_MODE = "factory", "default"   # built-in mode names
 
 # GPU threshold sits above NVIDIA's 87 C boost target (which a capped GPU fan will hold the
 # GPU near) so normal overshoot doesn't trip it, and below the GPU's own 97 C slowdown.
@@ -92,20 +95,21 @@ FAILSAFE_CPU_C, FAILSAFE_GPU_C, FAILSAFE_SAMPLES = 95, 94, 3
 log = logging.getLogger("gt76-fanctld")
 
 
-def _load_lightbar():
-    """tools/lightbar.py: beside this file when installed, under tools/ in the repository."""
+def _load_tool(name):
+    """tools/<name>.py: beside this file when installed, under tools/ in the repository."""
     here = os.path.dirname(os.path.abspath(__file__))
-    for path in (f"{here}/lightbar.py", f"{here}/tools/lightbar.py"):
+    for path in (f"{here}/{name}.py", f"{here}/tools/{name}.py"):
         if os.path.exists(path):
-            spec = importlib.util.spec_from_file_location("lightbar", path)
+            spec = importlib.util.spec_from_file_location(name, path)
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             return mod
     return None
 
 
-lightbar = _load_lightbar()
-LIGHTS_RESUME_PASSES = 5   # enforcement passes (2 s apart) that re-send the colors after a resume
+lightbar = _load_tool("lightbar")
+keyboard = _load_tool("keyboard")
+RESUME_PASSES = 5   # enforcement passes (2 s apart) that re-send the lighting after a resume
 
 
 # --- Low-level I/O -------------------------------------------------------------------
@@ -174,6 +178,120 @@ def rpm(ec, addr):
     return RPM_CONST // period if period else 0
 
 
+def write_json(name, data):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = f"{STATE_DIR}/{name}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, f"{STATE_DIR}/{name}")
+
+
+# --- USB lighting (light bars, keyboard) ---------------------------------------------
+def rgb(c):
+    c = [int(v) for v in c]
+    if len(c) != 3 or not all(0 <= v <= 255 for v in c):
+        raise ValueError("colors must be [r, g, b] with values 0..255")
+    return c
+
+
+def color_stops(stops):
+    stops = [rgb(c) for c in stops]
+    if not 1 <= len(stops) <= 8:
+        raise ValueError("need 1..8 color stops")
+    return stops
+
+
+def validate_lights(l):
+    if l is None:
+        return None
+    stops = color_stops(l["stops"])
+    brightness = int(l.get("brightness", 255))
+    if not 0 <= brightness <= 255:
+        raise ValueError("brightness must be 0..255")
+    return {"name": str(l.get("name", "Custom"))[:40], "stops": stops, "sides": rgb(l["sides"]),
+            "brightness": brightness}
+
+
+def validate_keyboard(k):
+    """{"preset": name} (an animated effect) or {"name", "stops"} (static colors fading left to right)."""
+    if k is None:
+        return None
+    if "preset" in k:
+        if keyboard is None or k["preset"] not in keyboard.PRESETS:
+            raise ValueError(f"unknown keyboard preset {k['preset']!r}")
+        return {"name": k["preset"], "preset": k["preset"]}
+    return {"name": str(k.get("name", "Custom"))[:40], "stops": color_stops(k["stops"])}
+
+
+def show_lights(tool, path, l):
+    ctl = tool.Controller(path)
+    try:
+        ctl.show(tool.gradient([tuple(c) for c in l["stops"]]), tuple(l["sides"]), l["brightness"])
+    finally:
+        ctl.close()
+
+
+def show_keyboard(tool, path, k):
+    kb = tool.Keyboard(path)
+    try:
+        kb.show(tool.reports_for(k))
+    finally:
+        kb.close()
+
+
+class UsbLighting:
+    """One USB lighting controller. The chosen setting is saved to STATE_DIR/<key>.json and sent
+    whenever the controller is new to the service (boot, re-enumeration) or when forced (a new
+    choice, a resume). None means never set: the controller is left alone."""
+
+    def __init__(self, key, label, tool, validate, show):
+        self.key, self.label, self.tool, self.validate, self.show = key, label, tool, validate, show
+        self.lock = threading.Lock()
+        self.error = None
+        self.sent_to = None   # sysfs identity of the controller last written
+        self.setting = self._load()
+
+    def _load(self):
+        try:
+            with open(f"{STATE_DIR}/{self.key}.json") as f:
+                return self.validate(json.load(f))
+        except FileNotFoundError:
+            return None
+        except (ValueError, KeyError, TypeError, OSError) as e:
+            log.error("ignoring unreadable %s.json: %s", self.key, e)
+            return None
+
+    def set(self, setting):
+        self.setting = self.validate(setting)
+        if self.setting is None:
+            try:
+                os.remove(f"{STATE_DIR}/{self.key}.json")
+            except FileNotFoundError:
+                pass
+            return
+        write_json(f"{self.key}.json", self.setting)
+        self.apply(force=True)
+        log.info("%s set to %s", self.label, self.setting["name"])
+
+    def apply(self, force=False):
+        with self.lock:
+            if self.setting is None or self.tool is None:
+                return
+            path = self.tool.find_device()
+            if not path:
+                self.error, self.sent_to = f"{self.label} controller not found", None
+                return
+            ident = self.tool.device_identity(path)
+            if ident == self.sent_to and not force:
+                return
+            try:
+                self.show(self.tool, path, self.setting)
+                self.sent_to, self.error = ident, None
+            except OSError as e:
+                self.error, self.sent_to = f"{self.label}: {e}", None
+                log.error(self.error)
+
+
 # --- Controller ----------------------------------------------------------------------
 class Controller:
     def __init__(self):
@@ -187,11 +305,9 @@ class Controller:
         self.last_energy = None   # (energy_uj, time) for package power
         self.live_ec = None       # (time, map with EC_LIVE_REGS) shared by status and failsafe
         self.thresholds = None    # (cpu, gpu) band thresholds, verified by the last guard read
-        self.lights_lock = threading.Lock()
-        self.lights = self._load_lights()  # None: never set, leave the controller alone
-        self.lights_error = None
-        self.lights_sent_to = None  # sysfs identity of the controller last written
-        self.lights_resend = 0      # passes left that re-send after a resume
+        self.lighting = {"lights": UsbLighting("lights", "light-bar", lightbar, validate_lights, show_lights),
+                         "keyboard": UsbLighting("keyboard", "keyboard", keyboard, validate_keyboard, show_keyboard)}
+        self.resume_passes = 0      # passes left that re-send the lighting after a resume
         self.sleep_clock = self._slept()
 
     # Settings files
@@ -205,14 +321,6 @@ class Controller:
             log.error("ignoring unreadable defaults.json: %s", e)
             return copy.deepcopy(INITIAL_DEFAULTS)
 
-    @staticmethod
-    def _write_json(name, data):
-        os.makedirs(STATE_DIR, exist_ok=True)
-        tmp = f"{STATE_DIR}/{name}.tmp"
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp, f"{STATE_DIR}/{name}")
-
     def _load_modes(self):
         try:
             with open(f"{STATE_DIR}/modes.json") as f:
@@ -225,95 +333,43 @@ class Controller:
         modes = {}
         for name, s in saved.items():
             try:
-                modes[self.validate_mode_name(name)] = self.validate(s)
+                name = self.validate_mode_name(name)
+                if name in (FACTORY_MODE, DEFAULT_MODE):
+                    raise ValueError("reserved name")
+                modes[name] = self.validate(s)
             except (ValueError, KeyError, TypeError) as e:
                 log.error("ignoring invalid mode %r: %s", name, e)
         return modes
 
     @staticmethod
     def validate_mode_name(name):
+        """Stripped name; the built-in names match in any case."""
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 40:
             raise ValueError("mode name must be 1..40 characters")
-        return name.strip()
+        name = name.strip()
+        return name.lower() if name.lower() in (FACTORY_MODE, DEFAULT_MODE) else name
 
-    def _load_lights(self):
-        try:
-            with open(f"{STATE_DIR}/lights.json") as f:
-                return self.validate_lights(json.load(f))
-        except FileNotFoundError:
-            return None
-        except (ValueError, KeyError, TypeError, OSError) as e:
-            log.error("ignoring unreadable lights.json: %s", e)
-            return None
-
-    @staticmethod
-    def validate_lights(l):
-        if l is None:
-            return None
-        def rgb(c):
-            c = [int(v) for v in c]
-            if len(c) != 3 or not all(0 <= v <= 255 for v in c):
-                raise ValueError("colors must be [r, g, b] with values 0..255")
-            return c
-        stops = [rgb(c) for c in l["stops"]]
-        if not 1 <= len(stops) <= 8:
-            raise ValueError("lights need 1..8 color stops")
-        brightness = int(l.get("brightness", 255))
-        if not 0 <= brightness <= 255:
-            raise ValueError("brightness must be 0..255")
-        return {"name": str(l.get("name", "Custom"))[:40], "stops": stops, "sides": rgb(l["sides"]),
-                "brightness": brightness}
+    def all_modes(self):
+        """Built-in modes first, then the saved ones by name."""
+        return {FACTORY_MODE: FACTORY, DEFAULT_MODE: self.defaults,
+                **{k: self.modes[k] for k in sorted(self.modes, key=str.lower)}}
 
     @staticmethod
     def _slept():
         """Seconds spent asleep since boot (CLOCK_BOOTTIME counts sleep, CLOCK_MONOTONIC doesn't)."""
         return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
 
-    def apply_lights(self, force=False):
-        """Send the saved colors if the controller is new to us (boot, replug) or force is set."""
-        with self.lights_lock:
-            if self.lights is None or lightbar is None:
-                return
-            path = lightbar.find_device()
-            if not path:
-                self.lights_error, self.lights_sent_to = "light-bar controller not found", None
-                return
-            ident = lightbar.device_identity(path)
-            if ident == self.lights_sent_to and not force:
-                return
-            l = self.lights
-            try:
-                ctl = lightbar.Controller(path)
-                try:
-                    ctl.show(lightbar.gradient([tuple(c) for c in l["stops"]]), tuple(l["sides"]), l["brightness"])
-                finally:
-                    ctl.close()
-                self.lights_sent_to, self.lights_error = ident, None
-            except OSError as e:
-                self.lights_error, self.lights_sent_to = f"light bars: {e}", None
-                log.error(self.lights_error)
-
-    def lights_pass(self):
+    def lighting_pass(self):
+        """Send each lighting setting to a controller that is new to us; resend all after a resume."""
         slept = self._slept()
         if slept - self.sleep_clock > 1:
-            log.info("resumed from sleep; re-sending light-bar colors")
-            self.lights_resend = LIGHTS_RESUME_PASSES
+            log.info("resumed from sleep; re-sending lighting")
+            self.resume_passes = RESUME_PASSES
         self.sleep_clock = slept
-        force = self.lights_resend > 0
-        self.lights_resend = max(0, self.lights_resend - 1)
-        self.apply_lights(force)
-
-    def set_lights(self, l):
-        self.lights = self.validate_lights(l)
-        if self.lights is None:
-            try:
-                os.remove(f"{STATE_DIR}/lights.json")
-            except FileNotFoundError:
-                pass
-            return
-        self._write_json("lights.json", self.lights)
-        self.apply_lights(force=True)
-        log.info("lights set to %s", self.lights["name"])
+        force = self.resume_passes > 0
+        self.resume_passes = max(0, self.resume_passes - 1)
+        for lighting in self.lighting.values():
+            lighting.apply(force)
 
     def cpuinfo_max_mhz(self):
         return (read_int(f"{CPU_DIR}/cpu0/cpufreq/cpuinfo_max_freq") or 5300000) // 1000
@@ -435,7 +491,7 @@ class Controller:
 
     def enforce_loop(self):
         while True:
-            for step in (self.enforce_once, self.lights_pass):
+            for step in (self.enforce_once, self.lighting_pass):
                 try:
                     step()
                 except Exception:  # keep the service alive; the next pass retries
@@ -492,37 +548,42 @@ class Controller:
         with self.lock:
             if cmd == "apply":
                 self.set_live(dict(self.live, **req.get("settings", {})))
-            elif cmd == "restore":
-                which = req.get("which")
-                if which not in ("factory", "defaults"):
-                    raise ValueError("which must be 'factory' or 'defaults'")
-                self.set_live(FACTORY if which == "factory" else self.defaults)
-            elif cmd == "save_defaults":
-                self.defaults = copy.deepcopy(self.live)
-                self._write_json("defaults.json", self.defaults)
-                log.info("saved defaults %s", json.dumps(self.defaults))
-            elif cmd in ("save_mode", "load_mode", "delete_mode"):
+            elif cmd == "load_mode":
                 name = self.validate_mode_name(req.get("name"))
-                if cmd == "save_mode":
-                    self.modes[name] = copy.deepcopy(self.live)
-                    log.info("saved mode %r %s", name, json.dumps(self.live))
-                elif name not in self.modes:
+                modes = self.all_modes()
+                if name not in modes:
                     raise ValueError(f"no mode named {name!r}")
-                elif cmd == "load_mode":
-                    self.set_live(self.modes[name])
+                self.set_live(modes[name])
+            elif cmd == "save_mode":
+                name = self.validate_mode_name(req.get("name"))
+                if name == FACTORY_MODE:
+                    raise ValueError("the factory mode can't be overwritten")
+                if name == DEFAULT_MODE:
+                    self.defaults = copy.deepcopy(self.live)
+                    write_json("defaults.json", self.defaults)
                 else:
-                    del self.modes[name]
-                    log.info("deleted mode %r", name)
-                if cmd != "load_mode":
-                    self._write_json("modes.json", self.modes)
-            elif cmd == "lights":
-                self.set_lights(req["lights"])
+                    self.modes[name] = copy.deepcopy(self.live)
+                    write_json("modes.json", self.modes)
+                log.info("saved mode %r %s", name, json.dumps(self.live))
+            elif cmd == "delete_mode":
+                name = self.validate_mode_name(req.get("name"))
+                if name in (FACTORY_MODE, DEFAULT_MODE):
+                    raise ValueError(f"the {name} mode can't be deleted")
+                if name not in self.modes:
+                    raise ValueError(f"no mode named {name!r}")
+                del self.modes[name]
+                write_json("modes.json", self.modes)
+                log.info("deleted mode %r", name)
+            elif cmd in self.lighting:
+                self.lighting[cmd].set(req[cmd])
             elif cmd != "status":
                 raise ValueError(f"unknown cmd {cmd!r}")
-            return {"ok": True, "live": self.live, "defaults": self.defaults, "factory": FACTORY,
-                    "modes": self.modes,
-                    "hw": self.hw_status(), "failsafe": self.failsafe, "errors": self.errors,
-                    "lights": self.lights, "lights_error": self.lights_error}
+            resp = {"ok": True, "live": self.live, "modes": self.all_modes(), "hw": self.hw_status(),
+                    "failsafe": self.failsafe, "errors": self.errors,
+                    "keyboard_presets": sorted(keyboard.PRESETS) if keyboard else []}
+            for key, lighting in self.lighting.items():
+                resp[key], resp[f"{key}_error"] = lighting.setting, lighting.error
+            return resp
 
 
 # --- Socket server -------------------------------------------------------------------

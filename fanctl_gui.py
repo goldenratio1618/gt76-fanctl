@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""GT76 Fan Control: desktop UI for gt76-fanctld (fan curves, CPU clock cap, temperatures, light bars).
+"""GT76 Fan Control: desktop UI for gt76-fanctld (fan curves, CPU clock cap, temperatures, light bars,
+keyboard lighting).
 
 Runs as the normal user; all hardware changes go through the root service's socket.
 """
@@ -10,17 +11,19 @@ import os
 import socket
 import sys
 
-from PyQt6.QtCore import QRectF, Qt, QTimer
+from PyQt6.QtCore import QRectF, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QPainter
 from PyQt6.QtWidgets import (
-    QApplication, QButtonGroup, QColorDialog, QComboBox, QGridLayout, QGroupBox, QHBoxLayout,
-    QInputDialog, QLabel, QMainWindow, QMessageBox, QPushButton, QRadioButton, QSlider, QSpinBox,
-    QTabWidget, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QColorDialog, QComboBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
+    QInputDialog, QLabel, QMainWindow, QMessageBox, QPushButton, QRadioButton, QScrollArea, QSlider,
+    QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 SOCKET_PATH = os.environ.get("FANCTL_SOCKET", "/run/gt76-fanctl.sock")
 CLOCK_MIN_MHZ = 1000
 BANDS = 7
+FACTORY_MODE, DEFAULT_MODE = "factory", "default"   # built-in modes (see fanctld.py)
+MODE_LABELS = {FACTORY_MODE: "factory (read-only)", DEFAULT_MODE: "default (applied at boot)"}
 
 
 def _load_lightbar():
@@ -37,7 +40,8 @@ def _load_lightbar():
 
 lightbar = _load_lightbar()
 
-# Light-bar presets: name, front-bar color stops (left to right), side-bar color.
+# Color presets: name, color stops (left to right), light-bar side color. The keyboard uses the
+# same names and stops, fading across the keys.
 LIGHT_PRESETS = [
     ("Red", ["ff0000"], "ff0000"),
     ("Ember", ["ff1800", "ff7000", "ff1800"], "ff3000"),
@@ -64,6 +68,19 @@ def css_gradient(stops):
     return f"qlineargradient(x1:0, y1:0, x2:1, y2:0, {parts})"
 
 
+def preset_button(name, stops, checkable=False):
+    """A preset button painted with its colors."""
+    b = QPushButton(name)
+    b.setMinimumHeight(44)
+    b.setCheckable(checkable)
+    dark = sum(stops[0]) < 200 and len(stops) == 1
+    b.setStyleSheet(f"QPushButton {{ background: {css_gradient(stops)}; color: {'white' if dark else 'black'};"
+                    " font-weight: bold; border-radius: 6px; border: 1px solid #555; }"
+                    " QPushButton:hover { border: 2px solid palette(highlight); }"
+                    " QPushButton:checked { border: 3px solid palette(highlight); }")
+    return b
+
+
 def request(req, timeout=5):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
@@ -79,6 +96,25 @@ def request(req, timeout=5):
     if not resp.get("ok"):
         raise ValueError(resp.get("error", "request failed"))
     return resp
+
+
+class ScrollTab(QScrollArea):
+    """A tab page that scrolls vertically on a small screen instead of squeezing its controls
+    together, while still asking for its full size."""
+
+    def __init__(self, widget):
+        super().__init__()
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWidget(widget)
+
+    def sizeHint(self):
+        return self.widget().sizeHint() + QSize(self.verticalScrollBar().sizeHint().width(), 0)
+
+    def minimumSizeHint(self):
+        w = self.widget().minimumSizeHint()
+        return QSize(w.width() + self.verticalScrollBar().sizeHint().width(), min(w.height(), 200))
 
 
 def pl1_for_clock(mhz):
@@ -110,7 +146,7 @@ class CurveRow:
             lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
             sl = QSlider(Qt.Orientation.Vertical)
             sl.setRange(0, 100)
-            sl.setMinimumHeight(110)
+            sl.setFixedHeight(56)
             sp = QSpinBox()
             sp.setRange(0, 100)
             sp.setSuffix("%")
@@ -191,13 +227,8 @@ class LightsTab(QWidget):
         presets = QGroupBox("Presets")
         g = QGridLayout(presets)
         for i, (name, stops, sides) in enumerate(LIGHT_PRESETS):
-            b = QPushButton(name)
-            b.setMinimumHeight(44)
             rgb = [hex_rgb(c) for c in stops]
-            dark = sum(rgb[0]) < 200 and len(rgb) == 1
-            b.setStyleSheet(f"QPushButton {{ background: {css_gradient(rgb)}; color: {'white' if dark else 'black'};"
-                            " font-weight: bold; border-radius: 6px; border: 1px solid #555; }"
-                            " QPushButton:hover { border: 2px solid palette(highlight); }")
+            b = preset_button(name, rgb)
             b.clicked.connect(lambda _, n=name, st=rgb, sd=hex_rgb(sides): self.choose(n, st, sd))
             g.addWidget(b, i // 4, i % 4)
         v.addWidget(presets)
@@ -320,6 +351,98 @@ class LightsTab(QWidget):
         self.now.setText(text)
 
 
+class KeyboardTab(QWidget):
+    """Keyboard backlight: MSI's animated effects, static color presets (the light bars' presets,
+    fading across the keys), or one color of your choice."""
+
+    def __init__(self, window):
+        super().__init__()
+        self.app_window = window
+        self.color = [0, 170, 255]
+        self.effect_buttons = {}
+        v = QVBoxLayout(self)
+
+        self.presets_box = QGroupBox("Effects (animated)")
+        self.presets_grid = QGridLayout(self.presets_box)
+        v.addWidget(self.presets_box)
+
+        colors = QGroupBox("Colors (static, left to right)")
+        g = QGridLayout(colors)
+        self.color_buttons = {}
+        for i, (name, stops, _) in enumerate(LIGHT_PRESETS):
+            rgb = [hex_rgb(c) for c in stops]
+            b = preset_button(name, rgb, checkable=True)
+            b.clicked.connect(lambda _, n=name, st=rgb: self.send({"name": n, "stops": st}))
+            g.addWidget(b, i // 4, i % 4)
+            self.color_buttons[name] = b
+        v.addWidget(colors)
+
+        static = QGroupBox("One color")
+        h = QHBoxLayout(static)
+        h.addWidget(QLabel("Color:"))
+        self.color_button = QPushButton()
+        self.color_button.setFixedSize(56, 30)
+        self.color_button.setToolTip("Click to change")
+        self.color_button.clicked.connect(self.pick_color)
+        h.addWidget(self.color_button)
+        h.addStretch()
+        apply = QPushButton("Apply color")
+        apply.clicked.connect(lambda: self.send({"name": "#{:02x}{:02x}{:02x}".format(*self.color),
+                                                 "stops": [self.color]}))
+        h.addWidget(apply)
+        v.addWidget(static)
+
+        self.now = QLabel()
+        self.now.setWordWrap(True)
+        v.addWidget(self.now)
+        note = QLabel("Your choice is saved and restored at every boot and after sleep. Hardware faults: "
+                      "15 keys (Esc, F3, F5, T, J, the left Ctrl/Fn/Alt and others) can't show green, so "
+                      "yellows look red and greens look dark on them; with the lighting off, 19 other keys "
+                      "glow faintly green.")
+        note.setWordWrap(True)
+        v.addWidget(note)
+        v.addStretch()
+        self.redraw()
+
+    def redraw(self):
+        self.color_button.setStyleSheet(f"background: rgb({','.join(map(str, self.color))}); "
+                                        "border: 1px solid #555; border-radius: 4px;")
+
+    def pick_color(self):
+        c = QColorDialog.getColor(QColor(*self.color), self, "Keyboard color")
+        if c.isValid():
+            self.color = [c.red(), c.green(), c.blue()]
+            self.redraw()
+
+    def send(self, setting):
+        label = setting.get("preset") or setting["name"]
+        self.app_window.send({"cmd": "keyboard", "keyboard": setting}, f"Keyboard lighting set to {label}.")
+
+    def load(self, setting):
+        if setting and setting.get("name", "").startswith("#"):  # a color picked here
+            self.color = list(setting["stops"][0])
+            self.redraw()
+
+    def show_status(self, st):
+        if not self.effect_buttons:
+            for i, name in enumerate(st.get("keyboard_presets", [])):
+                b = QPushButton(name.replace("-", " ").capitalize())
+                b.setMinimumHeight(44)
+                b.setCheckable(True)
+                b.clicked.connect(lambda _, n=name: self.send({"preset": n}))
+                self.presets_grid.addWidget(b, i // 4, i % 4)
+                self.effect_buttons[name] = b
+        k = st.get("keyboard") or {}
+        for name, b in self.effect_buttons.items():
+            b.setChecked(k.get("preset") == name)
+        for name, b in self.color_buttons.items():
+            b.setChecked("stops" in k and k["name"] == name)
+        text = f"Now showing: <b>{html.escape(k['name'])}</b>" if k else "Not set yet: pick an effect or a color."
+        if st.get("keyboard_error"):
+            text += f"  <span style='color:#c0392b'>{html.escape(st['keyboard_error'])}</span>"
+        self.now.setText(text)
+
+
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -333,36 +456,61 @@ class Window(QMainWindow):
         outer.addWidget(self.tabs)
         fan_tab = QWidget()
         layout = QVBoxLayout(fan_tab)
-        self.tabs.addTab(fan_tab, "Fans && clock")
+        self.tabs.addTab(ScrollTab(fan_tab), "Fans && clock")
         self.lights_tab = LightsTab(self)
-        self.tabs.addTab(self.lights_tab, "Lights")
+        self.tabs.addTab(ScrollTab(self.lights_tab), "Lights")
+        self.keyboard_tab = KeyboardTab(self)
+        self.tabs.addTab(ScrollTab(self.keyboard_tab), "Keyboard")
 
-        # Live readings
-        now = QGroupBox("Now")
+        # Live readings: one row of "title / value" pairs
+        now = QFrame()
+        now.setFrameShape(QFrame.Shape.StyledPanel)
         g = QGridLayout(now)
         self.readouts = {}
         big = QFont()
-        big.setPointSize(big.pointSize() + 3)
+        big.setPointSize(big.pointSize() + 2)
         for col, (key, title) in enumerate([("cpu_temp", "CPU temp"), ("gpu_temp", "GPU temp"),
                                              ("cpu_fan", "CPU fan"), ("gpu_fan", "GPU fan"),
                                              ("clock", "CPU clock"), ("power", "CPU package")]):
-            t = QLabel(title)
+            t = QLabel(f"<small>{title}</small>")
             v = QLabel("–")
             v.setFont(big)
             g.addWidget(t, 0, col)
             g.addWidget(v, 1, col)
             self.readouts[key] = v
+        g.setVerticalSpacing(0)
         layout.addWidget(now)
 
+        # Modes: built-in factory and default, plus saved ones
+        self.modes_box = QGroupBox("Modes")
+        m = QGridLayout(self.modes_box)
+        self.mode_combo = QComboBox()
+        self.mode_combo.currentIndexChanged.connect(self.show_mode)
+        m.addWidget(self.mode_combo, 0, 0)
+        m.setColumnStretch(0, 1)
+        self.mode_buttons = {}
+        for col, (key, text, slot) in enumerate([("load", "Load", self.load_mode),
+                                                 ("save", "Save current as…", self.save_mode),
+                                                 ("delete", "Delete", self.delete_mode)], start=1):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            m.addWidget(b, 0, col)
+            self.mode_buttons[key] = b
+        self.mode_label = QLabel()
+        self.mode_label.setWordWrap(True)
+        m.addWidget(self.mode_label, 1, 0, 1, 4)
+        layout.addWidget(self.modes_box)
+
         # Clock cap
-        clock = QGroupBox("Max CPU clock (all cores)")
+        clock = QFrame()
+        clock.setFrameShape(QFrame.Shape.StyledPanel)
         h = QHBoxLayout(clock)
+        h.addWidget(QLabel("Max CPU clock (all cores):"))
         self.clock_slider = QSlider(Qt.Orientation.Horizontal)
         self.clock_slider.setRange(CLOCK_MIN_MHZ // 100, 53)
         self.clock_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
         self.clock_slider.setTickInterval(5)
         self.clock_label = QLabel()
-        self.clock_label.setMinimumWidth(260)
         self.clock_slider.valueChanged.connect(self.update_clock_label)
         self.clock_apply = QPushButton("Apply clock")
         self.clock_apply.clicked.connect(self.apply_clock)
@@ -373,58 +521,32 @@ class Window(QMainWindow):
 
         # Fan curves
         fans = QGroupBox("Fan curves (fan speed % per temperature band)")
+        fans.setToolTip("Fans ramp gradually: about 45 s (CPU) to 90 s (GPU) to reach a new speed. "
+                        "If a custom curve lets the CPU reach 95 °C or the GPU 94 °C, the service "
+                        "switches the fans back to the factory curve.")
         v = QVBoxLayout(fans)
         modes = QHBoxLayout()
-        self.mode_auto = QRadioButton("Auto (EC factory behaviour; curves below are ignored)")
-        self.mode_adv = QRadioButton("Advanced (EC follows the curves below)")
+        self.mode_auto = QRadioButton("Auto (factory behaviour, curves ignored)")
+        self.mode_adv = QRadioButton("Advanced (follow the curves)")
         self.mode_group = QButtonGroup(self)
         self.mode_group.addButton(self.mode_auto)
         self.mode_group.addButton(self.mode_adv)
         modes.addWidget(self.mode_auto)
         modes.addWidget(self.mode_adv)
         modes.addStretch()
-        v.addLayout(modes)
-        grid = QGridLayout()
-        self.cpu_row = CurveRow(grid, 0, "CPU fan")
-        self.gpu_row = CurveRow(grid, 3, "GPU fan")
-        v.addLayout(grid)
-        note = QLabel("Fans ramp gradually: about 45 s (CPU) to 90 s (GPU) to reach a new speed. "
-                      "If a custom curve lets the CPU reach 95 °C or the GPU 94 °C, the service "
-                      "switches the fans back to the factory curve.")
-        note.setWordWrap(True)
-        v.addWidget(note)
         self.fan_apply = QPushButton("Apply fan settings")
         self.fan_apply.clicked.connect(self.apply_fans)
-        v.addWidget(self.fan_apply, alignment=Qt.AlignmentFlag.AlignRight)
+        modes.addWidget(self.fan_apply)
+        v.addLayout(modes)
+        grid = QGridLayout()
+        grid.setVerticalSpacing(2)
+        self.cpu_row = CurveRow(grid, 0, "CPU fan")
+        grid.setRowMinimumHeight(3, 8)
+        self.gpu_row = CurveRow(grid, 4, "GPU fan")
+        v.addLayout(grid)
         layout.addWidget(fans)
+        layout.addStretch()
 
-        # Restore / save
-        buttons = QHBoxLayout()
-        for text, slot in [("Restore factory", lambda: self.restore("factory")),
-                           ("Restore my defaults", lambda: self.restore("defaults")),
-                           ("Save current as my defaults", self.save_defaults)]:
-            b = QPushButton(text)
-            b.clicked.connect(slot)
-            buttons.addWidget(b)
-        layout.addLayout(buttons)
-        modes = QHBoxLayout()
-        modes.addWidget(QLabel("Mode:"))
-        self.mode_combo = QComboBox()
-        self.mode_combo.setMinimumWidth(160)
-        self.mode_combo.currentTextChanged.connect(self.show_mode)
-        modes.addWidget(self.mode_combo, 1)
-        for text, slot in [("Load mode", self.load_mode), ("Save current as mode…", self.save_mode),
-                           ("Delete mode", self.delete_mode)]:
-            b = QPushButton(text)
-            b.clicked.connect(slot)
-            modes.addWidget(b)
-        layout.addLayout(modes)
-        self.mode_label = QLabel()
-        self.mode_label.setWordWrap(True)
-        layout.addWidget(self.mode_label)
-        self.defaults_label = QLabel()
-        self.defaults_label.setWordWrap(True)
-        layout.addWidget(self.defaults_label)
         self.message = QLabel()
         self.message.setWordWrap(True)
         outer.addWidget(self.message)
@@ -433,11 +555,18 @@ class Window(QMainWindow):
         self.timer.timeout.connect(self.refresh)
         self.timer.start(1000)
         self.refresh()
+        self.fit_to_screen()
+
+    def fit_to_screen(self):
+        """Open at full size when it fits; otherwise as large as the screen allows (the tabs scroll)."""
+        avail = self.screen().availableGeometry()
+        hint = self.sizeHint()
+        self.resize(min(hint.width(), avail.width()), min(hint.height(), avail.height() - 40))
 
     # Helpers
     def update_clock_label(self):
         mhz = self.clock_slider.value() * 100
-        self.clock_label.setText(f"{mhz / 1000:.1f} GHz  (sustained power limit {pl1_for_clock(mhz)} W)")
+        self.clock_label.setText(f"{mhz / 1000:.1f} GHz (PL1 {pl1_for_clock(mhz)} W)")
 
     def show_error(self, text):
         self.message.setText(f"<span style='color:#c0392b'>{text}</span>")
@@ -458,8 +587,9 @@ class Window(QMainWindow):
                 and self.cpu_row.values() == live["cpu_curve"] and self.gpu_row.values() == live["gpu_curve"])
 
     def describe(self, s):
-        return (f"{s['max_clock_mhz'] / 1000:.1f} GHz cap, PL1 {s['pl1_w']} W, fans {s['fan_mode']} "
-                f"(CPU {'/'.join(map(str, s['cpu_curve']))}, GPU {'/'.join(map(str, s['gpu_curve']))})")
+        fans = (f"fans: CPU {'/'.join(map(str, s['cpu_curve']))} %, GPU {'/'.join(map(str, s['gpu_curve']))} %"
+                if s["fan_mode"] == "advanced" else "fans: auto")
+        return f"{s['max_clock_mhz'] / 1000:.1f} GHz cap, PL1 {s['pl1_w']} W, {fans}"
 
     def send(self, req, done=None):
         try:
@@ -472,60 +602,73 @@ class Window(QMainWindow):
         self.show_status()
         return True
 
+    def clock_settings(self):
+        mhz = self.clock_slider.value() * 100
+        return {"max_clock_mhz": mhz, "pl1_w": pl1_for_clock(mhz)}
+
+    def fan_settings(self):
+        return {"fan_mode": "advanced" if self.mode_adv.isChecked() else "auto",
+                "cpu_curve": self.cpu_row.values(), "gpu_curve": self.gpu_row.values()}
+
     # Actions
     def apply_clock(self):
-        mhz = self.clock_slider.value() * 100
-        self.send({"cmd": "apply", "settings": {"max_clock_mhz": mhz, "pl1_w": pl1_for_clock(mhz)}},
-                  f"Clock cap set to {mhz / 1000:.1f} GHz.")
+        s = self.clock_settings()
+        self.send({"cmd": "apply", "settings": s}, f"Clock cap set to {s['max_clock_mhz'] / 1000:.1f} GHz.")
 
     def apply_fans(self):
-        mode = "advanced" if self.mode_adv.isChecked() else "auto"
-        self.send({"cmd": "apply", "settings": {"fan_mode": mode, "cpu_curve": self.cpu_row.values(),
-                                                "gpu_curve": self.gpu_row.values()}},
-                  f"Fan settings applied ({mode} mode).")
+        s = self.fan_settings()
+        self.send({"cmd": "apply", "settings": s}, f"Fan settings applied ({s['fan_mode']} mode).")
 
-    def restore(self, which):
-        self.send({"cmd": "restore", "which": which},
-                  "Restored factory settings." if which == "factory" else "Restored your defaults.")
-
-    def save_defaults(self):
-        if not self.status:
-            return
-        live = self.status["live"]
-        if QMessageBox.question(self, "Save defaults",
-                                f"Apply these at every boot?\n\n{self.describe(live)}") \
-                == QMessageBox.StandardButton.Yes:
-            self.send({"cmd": "save_defaults"}, "Saved as your defaults.")
+    def selected_mode(self):
+        return self.mode_combo.currentData()
 
     def load_mode(self):
-        name = self.mode_combo.currentText()
+        name = self.selected_mode()
         if name:
             self.send({"cmd": "load_mode", "name": name}, f"Loaded mode “{name}”.")
 
     def save_mode(self):
         if not self.status:
             return
-        name, ok = QInputDialog.getText(self, "Save mode", "Save the current settings as mode:",
-                                        text=self.mode_combo.currentText())
+        modes = self.status["modes"]
+        choices = [n for n in modes if n != FACTORY_MODE]
+        current = self.selected_mode()
+        name, ok = QInputDialog.getItem(
+            self, "Save mode", "Save the current settings as mode (pick one to replace, or type a new name):",
+            choices, choices.index(current) if current in choices else 0, True)
         name = name.strip()
         if not ok or not name:
             return
-        if name in self.status.get("modes", {}) and QMessageBox.question(
-                self, "Save mode", f"Replace mode “{name}”?") != QMessageBox.StandardButton.Yes:
+        if name.lower() == FACTORY_MODE:
+            self.show_error("The factory mode can't be overwritten.")
             return
-        if self.send({"cmd": "save_mode", "name": name}, f"Saved mode “{name}”."):
-            self.mode_combo.setCurrentText(name)
+        # The service saves its live settings, so apply any edits still pending in the controls first.
+        pending = {} if self.controls_unedited() else {**self.clock_settings(), **self.fan_settings()}
+        if name.lower() == DEFAULT_MODE:
+            name = DEFAULT_MODE
+            question = f"Apply these at every boot?\n\n{self.describe(dict(self.status['live'], **pending))}"
+        else:
+            question = f"Replace mode “{name}”?" if name in modes else None
+        if question and QMessageBox.question(self, "Save mode", question) != QMessageBox.StandardButton.Yes:
+            return
+        if pending and not self.send({"cmd": "apply", "settings": pending}):
+            return
+        if self.send({"cmd": "save_mode", "name": name},
+                     f"Applied your edits and saved mode “{name}”." if pending else f"Saved mode “{name}”."):
+            self.mode_combo.setCurrentIndex(self.mode_combo.findData(name))
 
     def delete_mode(self):
-        name = self.mode_combo.currentText()
+        name = self.selected_mode()
         if name and QMessageBox.question(self, "Delete mode", f"Delete mode “{name}”?") \
                 == QMessageBox.StandardButton.Yes:
             self.send({"cmd": "delete_mode", "name": name}, f"Deleted mode “{name}”.")
 
-    def show_mode(self, name):
-        modes = (self.status or {}).get("modes", {})
-        self.mode_label.setText(f"<small>{html.escape(name)}: {self.describe(modes[name])}</small>"
-                                if name in modes else "<small>No saved modes yet.</small>" if not modes else "")
+    def show_mode(self, *_):
+        if not self.status:
+            return
+        modes, name = self.status["modes"], self.selected_mode()
+        self.mode_buttons["delete"].setEnabled(name not in (FACTORY_MODE, DEFAULT_MODE))
+        self.mode_label.setText(f"<small>{self.describe(modes[name])}</small>" if name in modes else "")
 
     # Refresh
     def refresh(self):
@@ -539,12 +682,29 @@ class Window(QMainWindow):
         if not self.loaded:
             self.load_controls(live)
             self.lights_tab.load(self.status.get("lights"))
+            self.keyboard_tab.load(self.status.get("keyboard"))
             self.loaded = True
         elif live != self.loaded_live and self.controls_unedited():
             self.load_controls(live)  # changed elsewhere (another client or a script); follow it
         if self.message.text().startswith("<span"):  # clear a stale error; show_status re-raises live ones
             self.message.clear()
         self.show_status()
+
+    def show_modes(self, st):
+        modes = st["modes"]
+        if list(modes) != [self.mode_combo.itemData(i) for i in range(self.mode_combo.count())]:
+            current = self.selected_mode()
+            self.mode_combo.blockSignals(True)
+            self.mode_combo.clear()
+            for name in modes:
+                self.mode_combo.addItem(MODE_LABELS.get(name, name), name)
+            self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(current if current in modes
+                                                                             else DEFAULT_MODE)))
+            self.mode_combo.blockSignals(False)
+        active = [n for n, s in modes.items() if s == st["live"]]
+        self.modes_box.setTitle(f"Modes (active: {', '.join(active)})" if active
+                                else "Modes (active: unsaved settings)")
+        self.show_mode()
 
     def show_status(self):
         st, hw = self.status, self.status["hw"]
@@ -563,18 +723,9 @@ class Window(QMainWindow):
         avg = f"{hw['avg_mhz'] / 1000:.2f}" if hw.get("avg_mhz") else "–"
         r["clock"].setText(f"{avg} / {hw['max_clock_mhz'] / 1000:.1f} GHz")
         r["power"].setText(f"{hw['pkg_w']:.0f} W" if hw.get("pkg_w") is not None else "–")
-        self.defaults_label.setText(f"<small>My defaults: {self.describe(st['defaults'])}</small>")
-        names = sorted(st.get("modes", {}), key=str.lower)
-        if names != [self.mode_combo.itemText(i) for i in range(self.mode_combo.count())]:
-            current = self.mode_combo.currentText()
-            self.mode_combo.blockSignals(True)
-            self.mode_combo.clear()
-            self.mode_combo.addItems(names)
-            if current in names:
-                self.mode_combo.setCurrentText(current)
-            self.mode_combo.blockSignals(False)
-        self.show_mode(self.mode_combo.currentText())
+        self.show_modes(st)
         self.lights_tab.show_status(st)
+        self.keyboard_tab.show_status(st)
         if st.get("failsafe"):
             self.show_error(st["failsafe"])
         elif st.get("errors"):

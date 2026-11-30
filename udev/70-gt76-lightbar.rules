@@ -1,2 +1,0 @@
-# GT76 Titan light bars (SteelSeries ALC 1038:1130): let the logged-in user drive them
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="1130", TAG+="uaccess"

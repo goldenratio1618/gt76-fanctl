@@ -174,25 +174,32 @@ class FanctldTest(unittest.TestCase):
         self.assertEqual(self.writes, [])
         self.assertTrue(any("firmware" in e for e in self.c.errors))
 
-    def test_restore_and_save_defaults(self):
+    def test_builtin_modes(self):
         self.c.handle({"cmd": "apply", "settings": {"max_clock_mhz": 4100, "pl1_w": 160}})
-        self.c.handle({"cmd": "save_defaults"})
+        self.c.handle({"cmd": "save_mode", "name": "Default"})  # built-in names match in any case
         with open(f"{self.root}/etc/defaults.json") as f:
             self.assertEqual(json.load(f)["max_clock_mhz"], 4100)
         self.assertEqual(self.m.Controller().defaults["max_clock_mhz"], 4100)
-        st = self.c.handle({"cmd": "restore", "which": "factory"})
+        st = self.c.handle({"cmd": "load_mode", "name": "factory"})
         self.assertEqual(st["live"], self.m.FACTORY)
+        self.assertEqual(list(st["modes"]), ["factory", "default"])
         self.assertEqual(self.sysint("devices/system/cpu/cpu0/cpufreq/scaling_max_freq"), 5300000)
-        self.assertEqual(self.c.handle({"cmd": "restore", "which": "defaults"})["live"]["max_clock_mhz"], 4100)
+        self.assertEqual(self.c.handle({"cmd": "load_mode", "name": "default"})["live"]["max_clock_mhz"], 4100)
+        for bad in ({"cmd": "save_mode", "name": "Factory"}, {"cmd": "delete_mode", "name": "factory"},
+                    {"cmd": "delete_mode", "name": "default"}):
+            with self.assertRaises(ValueError, msg=bad):
+                self.c.handle(bad)
+        self.assertEqual(self.c.handle({"cmd": "status"})["modes"]["factory"], self.m.FACTORY)
 
     def test_named_modes(self):
         self.c.handle({"cmd": "apply", "settings": {"max_clock_mhz": 3700, "pl1_w": 115,
                                                     "cpu_curve": [20, 40, 50, 50, 50, 50, 50]}})
         travel = dict(self.c.live)
         st = self.c.handle({"cmd": "save_mode", "name": " travel "})
-        self.assertEqual(st["modes"], {"travel": travel})
+        self.assertEqual(list(st["modes"]), ["factory", "default", "travel"])
+        self.assertEqual(st["modes"]["travel"], travel)
         self.assertEqual(self.m.Controller().modes, {"travel": travel})  # persisted
-        self.c.handle({"cmd": "restore", "which": "factory"})
+        self.c.handle({"cmd": "load_mode", "name": "factory"})
         st = self.c.handle({"cmd": "load_mode", "name": "travel"})
         self.assertEqual(st["live"], travel)
         self.assertEqual(self.sysint("devices/system/cpu/cpu0/cpufreq/scaling_max_freq"), 3700000)
@@ -200,8 +207,14 @@ class FanctldTest(unittest.TestCase):
                     {"cmd": "delete_mode"}):
             with self.assertRaises(ValueError, msg=bad):
                 self.c.handle(bad)
-        self.assertEqual(self.c.handle({"cmd": "delete_mode", "name": "travel"})["modes"], {})
+        self.assertNotIn("travel", self.c.handle({"cmd": "delete_mode", "name": "travel"})["modes"])
         self.assertEqual(self.m.Controller().modes, {})
+
+    def test_saved_mode_with_builtin_name_ignored(self):
+        os.makedirs(f"{self.root}/etc", exist_ok=True)
+        with open(f"{self.root}/etc/modes.json", "w") as f:
+            json.dump({"factory": self.m.INITIAL_DEFAULTS, "quiet": self.m.INITIAL_DEFAULTS}, f)
+        self.assertEqual(list(self.m.Controller().modes), ["quiet"])
 
     def test_status_readings(self):
         hw = self.c.handle({"cmd": "status"})["hw"]
@@ -224,9 +237,23 @@ class FanctldTest(unittest.TestCase):
         lb.Controller = FakeCtl
         return shows
 
+    def fake_keyboard(self):
+        """Replace the USB keyboard controller with a recorder; returns the list of report lists shown."""
+        shows, kb = [], self.m.keyboard
+        self.kb_ident = "/sys/devices/x/0003:1038:1122.0005"
+
+        class FakeKb:
+            def __init__(self, path): pass
+            def show(self, reports): shows.append(reports)
+            def close(self): pass
+        kb.find_device = lambda: "/dev/hidraw4"
+        kb.device_identity = lambda path: self.kb_ident
+        kb.Keyboard = FakeKb
+        return shows
+
     def test_lights_saved_and_resent_after_sleep_or_replug(self):
         shows = self.fake_lights()
-        self.c.lights_pass()
+        self.c.lighting_pass()
         self.assertEqual(shows, [])  # nothing chosen yet: controller left alone
         st = self.c.handle({"cmd": "lights", "lights": {"name": "Ocean", "stops": [[0, 0, 255], [0, 255, 255]],
                                                         "sides": [0, 0, 255], "brightness": 128}})
@@ -234,18 +261,45 @@ class FanctldTest(unittest.TestCase):
         self.assertEqual(len(shows), 1)
         front, sides, brightness = shows[0]
         self.assertEqual((front[0], front[-1], sides, brightness), ((0, 0, 255), (0, 255, 255), (0, 0, 255), 128))
-        self.assertEqual(self.m.Controller().lights["name"], "Ocean")  # saved for the next boot
+        self.assertEqual(self.m.Controller().lighting["lights"].setting["name"], "Ocean")  # saved for the next boot
 
-        self.c.lights_pass()
+        self.c.lighting_pass()
         self.assertEqual(len(shows), 1)  # same controller, no sleep: not re-sent
         slept = self.c.sleep_clock
         self.c._slept = lambda: slept + 30  # 30 s asleep
-        for _ in range(self.m.LIGHTS_RESUME_PASSES + 2):
-            self.c.lights_pass()
-        self.assertEqual(len(shows), 1 + self.m.LIGHTS_RESUME_PASSES)
+        for _ in range(self.m.RESUME_PASSES + 2):
+            self.c.lighting_pass()
+        self.assertEqual(len(shows), 1 + self.m.RESUME_PASSES)
         self.light_ident = "/sys/devices/x/0003:1038:1130.0009"  # re-enumerated
-        self.c.lights_pass()
-        self.assertEqual(len(shows), 2 + self.m.LIGHTS_RESUME_PASSES)
+        self.c.lighting_pass()
+        self.assertEqual(len(shows), 2 + self.m.RESUME_PASSES)
+
+    def test_keyboard_saved_and_resent_independently(self):
+        lights, keys = self.fake_lights(), self.fake_keyboard()
+        self.c.lighting_pass()
+        self.assertEqual(keys, [])  # nothing chosen yet: controller left alone
+        st = self.c.handle({"cmd": "keyboard", "keyboard": {"preset": "chakra"}})
+        self.assertEqual(st["keyboard"], {"name": "chakra", "preset": "chakra"})
+        self.assertIn("chakra", st["keyboard_presets"])
+        self.assertEqual(keys, [self.m.keyboard.preset_reports("chakra")])
+        self.assertEqual(lights, [])  # the light bars weren't touched
+        self.assertEqual(self.m.Controller().lighting["keyboard"].setting["preset"], "chakra")  # saved
+
+        st = self.c.handle({"cmd": "keyboard", "keyboard": {"name": "Ocean", "stops": [[0, 0, 255], [0, 255, 255]]}})
+        self.assertEqual(st["keyboard"], {"name": "Ocean", "stops": [[0, 0, 255], [0, 255, 255]]})
+        self.assertEqual(keys[-1], self.m.keyboard.reports_for(st["keyboard"]))
+        self.kb_ident = "/sys/devices/x/0003:1038:1122.0007"  # re-enumerated
+        self.c.lighting_pass()
+        self.assertEqual(len(keys), 3)
+        self.c.lighting_pass()
+        self.assertEqual(len(keys), 3)
+
+    def test_keyboard_validation(self):
+        self.fake_keyboard()
+        for bad in ({"preset": "nope"}, {"stops": [[0, 0]]}, {"stops": [[0, 0, 256]]}, {"stops": []},
+                    {"stops": [[0, 0, 0]] * 9}, {}):
+            with self.assertRaises((ValueError, KeyError), msg=bad):
+                self.c.handle({"cmd": "keyboard", "keyboard": bad})
 
     def test_lights_validation(self):
         self.fake_lights()

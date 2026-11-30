@@ -11,7 +11,7 @@ the protocol documented for the MSI GE66 Raider's light bar
 
 Colors are live only: this tool never sends the controller's save-to-flash (09 00) or reset (F1 00)
 commands, so settings last until the next power cycle and Windows' own settings are untouched.
-Needs read/write access to the controller's hidraw node (udev/70-gt76-lightbar.rules grants it to
+Needs read/write access to the controller's hidraw node (udev/70-gt76-lighting.rules grants it to
 the logged-in user).
 
 Usage:
@@ -145,7 +145,7 @@ def main(argv=None):
     try:
         ctl = Controller(path)
     except PermissionError:
-        sys.exit(f"no access to {path}; install udev/70-gt76-lightbar.rules (install.sh does this) and log in again")
+        sys.exit(f"no access to {path}; install udev/70-gt76-lighting.rules (install.sh does this) and log in again")
     try:
         if a.cmd == "version":
             print(ctl.version() or "no reply")

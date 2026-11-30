@@ -12,11 +12,13 @@ affiliated with MSI.
   fixed regardless of how many cores are busy. A matching sustained power limit (PL1) is set
   automatically as a noise safety net.
 - **Live readings**: CPU and GPU temperature, fan RPM and fan level, average clock, and CPU package power.
-- **Restore factory / Restore my defaults / Save current as my defaults**. Defaults are applied at
-  every boot.
-- **Named modes** (e.g. a quieter "travel" mode): save the current settings under a name, then load
-  or delete them from the **Mode** row. They're kept in `/etc/gt76-fanctl/modes.json`; loading a
-  mode doesn't change your boot defaults.
+- **Modes**: load, save and delete named settings (e.g. a quieter "travel" mode) from the **Modes**
+  row, which also shows which mode is active. Two are built in: **factory** (read-only) and
+  **default**, which is applied at every boot (save over it to change the boot settings). Saved
+  modes are kept in `/etc/gt76-fanctl/modes.json`, the default in `/etc/gt76-fanctl/defaults.json`.
+- **Lighting**: colors for the light bars, and animated effects or static color presets for the
+  per-key keyboard backlight, restored at every boot and after sleep.
+- Fits small screens: on a short display the tabs scroll instead of squeezing their controls.
 
 > **Only for this exact hardware.** The service refuses to write to the embedded controller (EC)
 > unless the EC firmware is `17H3EMS1.102` and the fan-curve tables are where expected. Writing
@@ -91,8 +93,37 @@ python3 tools/lightbar.py off
 ```
 
 Colors are live only. The tool never sends the controller's save-to-flash or reset commands, so a
-full power-off returns the bars to whatever was last saved from Windows. The keyboard's lighting is a
-separate controller (`1038:1122`) and isn't supported.
+full power-off returns the bars to whatever was last saved from Windows.
+
+## Keyboard lighting
+
+The per-key keyboard backlight is a second SteelSeries controller (USB `1038:1122`). The protocol
+and the eight effect presets (`tools/keyboard_presets.json`, recorded from MSI's software for the
+GE63/GE73/GE75) come from [msi-perkeyrgb](https://github.com/Askannz/msi-perkeyrgb)
+(MIT License, Copyright (c) 2018 Askannz); its GE75 key layout matches this keyboard.
+
+The app's **Keyboard** tab picks an animated effect, a static color preset (the light bars' presets,
+fading left to right across the keys by each key's measured position), or one color of your choice. Static colors are green-corrected (the green LEDs outshine the red ones; the
+curve in `tools/keyboard.py` was calibrated by eye so yellows and oranges look right). The service saves the choice
+to `/etc/gt76-fanctl/keyboard.json` and re-sends it at boot, when the controller reappears, and after
+every resume. The controller can't be read back, so the app shows what was last sent.
+
+For scripts (same udev rule as the light bars, until the next power cycle):
+
+```bash
+python3 tools/keyboard.py preset chakra     # aqua, chakra, default, disco, drain, freeway, rainbow-split, roulette
+python3 tools/keyboard.py color 00aaff
+python3 tools/keyboard.py gradient ff0000 ffff00 00ff00 0080ff   # static, left to right
+python3 tools/keyboard.py off
+```
+
+**Hardware faults on this machine's keyboard** (checked with solid green, red and off):
+
+- **No green** on 15 keys: Esc, `` ` ``, F3, F5, 4, T, J, 0, Num Lock, keypad + and 0, left Ctrl,
+  Fn, left Alt and right Ctrl; Alt Gr's green is weak. These keys show only the red and blue part
+  of a color: yellow and orange look red, green looks dark, cyan looks blue, white looks magenta.
+- **Green that never turns off** on 19 keys in a column pattern (3, Q, A, 6, Y, H, N, …): with the
+  lighting off or very dim they glow faintly green.
 
 ## Requirements
 
@@ -146,7 +177,7 @@ separate controller (`1038:1122`) and isn't supported.
    at 3.8 / 3.9 / 4.0 / 4.1 GHz after 2 minutes, and throttled at 4.2 GHz. After a repaste
    (`results/post-repaste/`), 5-minute runs settled at 76 / 81 / 84 / 89 / 93 °C at
    3.8–4.2 GHz with no throttling. `tools/compare_sweeps.py` charts two sweeps side by side.
-3. **Save current as my defaults.**
+3. Save it as a mode (**Save current as…**); pick **default** to apply it at every boot.
 
 ## GPU heat-soak test
 
