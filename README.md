@@ -17,7 +17,8 @@ affiliated with MSI.
   **default**, which is applied at every boot (save over it to change the boot settings). Saved
   modes are kept in `/etc/gt76-fanctl/modes.json`, the default in `/etc/gt76-fanctl/defaults.json`.
 - **Lighting**: colors for the light bars, and animated effects or static color presets for the
-  per-key keyboard backlight, restored at every boot and after sleep.
+  per-key keyboard backlight, restored at every boot and after sleep. The keyboard backlight
+  turns off while the lid is closed.
 - **Firewall**: one button allows or blocks devices on the home network (`10.0.0.0/24`) reaching
   the Gairos game server on TCP port 3000, so the server can keep running while the port stays
   closed between games. The service adds or deletes that single ufw rule (it can't change any
@@ -111,6 +112,11 @@ fading left to right across the keys by each key's measured position), or one co
 curve in `tools/keyboard.py` was calibrated by eye so yellows and oranges look right). The service saves the choice
 to `/etc/gt76-fanctl/keyboard.json` and re-sends it at boot, when the controller reappears, and after
 every resume. The controller can't be read back, so the app shows what was last sent.
+
+While the lid is closed (e.g. running on an external monitor) the service turns the keyboard
+backlight off, and it restores the saved choice when the lid opens, within about 2 s either way. It
+reads the lid from the kernel's "Lid Switch" input device. The light bars stay on. If no keyboard
+lighting was ever chosen, the service leaves the controller alone.
 
 For scripts (same udev rule as the light bars, until the next power cycle):
 

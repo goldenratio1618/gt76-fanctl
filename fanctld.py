@@ -30,9 +30,12 @@ The light bars and the keyboard backlight are two SteelSeries USB controllers (s
 tools/lightbar.py and tools/keyboard.py). The light bars lose their colors during sleep without
 re-enumerating, so the service re-sends each saved setting at boot, whenever its controller
 reappears, and for a few passes after each resume (detected as a jump between CLOCK_BOOTTIME,
-which counts sleep, and CLOCK_MONOTONIC, which doesn't).
+which counts sleep, and CLOCK_MONOTONIC, which doesn't). While the lid is closed the keyboard
+backlight is turned off, and the saved setting is restored when it opens.
 """
 import copy
+import fcntl
+import glob
 import grp
 import importlib.util
 import json
@@ -240,17 +243,32 @@ def show_keyboard(tool, path, k):
         kb.close()
 
 
+KEYBOARD_OFF = {"name": "Off", "stops": [[0, 0, 0]]}
+
+
 class UsbLighting:
     """One USB lighting controller. The chosen setting is saved to STATE_DIR/<key>.json and sent
     whenever the controller is new to the service (boot, re-enumeration) or when forced (a new
-    choice, a resume). None means never set: the controller is left alone."""
+    choice, a resume, going dark or lit again). While dark, the `off` setting is sent instead.
+    None means never set: the controller is left alone."""
 
-    def __init__(self, key, label, tool, validate, show):
+    def __init__(self, key, label, tool, validate, show, off=None):
         self.key, self.label, self.tool, self.validate, self.show = key, label, tool, validate, show
+        self.off = off
+        self.dark = False     # True while `off` replaces the setting (the lid is closed)
         self.lock = threading.Lock()
         self.error = None
         self.sent_to = None   # sysfs identity of the controller last written
         self.setting = self._load()
+
+    def set_dark(self, dark):
+        """Show `off` instead of the setting (dark=True), or the setting again; sent on the next apply."""
+        with self.lock:
+            if dark == self.dark:
+                return
+            self.dark, self.sent_to = dark, None
+            if self.setting is not None:
+                log.info("%s %s", self.label, "off (lid closed)" if dark else f"back to {self.setting['name']}")
 
     def _load(self):
         try:
@@ -286,11 +304,38 @@ class UsbLighting:
             if ident == self.sent_to and not force:
                 return
             try:
-                self.show(self.tool, path, self.setting)
+                self.show(self.tool, path, self.off if self.dark else self.setting)
                 self.sent_to, self.error = ident, None
             except OSError as e:
                 self.error, self.sent_to = f"{self.label}: {e}", None
                 log.error(self.error)
+
+
+# --- Lid switch ----------------------------------------------------------------------
+INPUT_CLASS = SYSROOT + "/sys/class/input"
+DEV_INPUT = SYSROOT + "/dev/input"
+EVIOCGSW_8 = (2 << 30) | (8 << 16) | (ord("E") << 8) | 0x1B   # _IOC_READ, 'E', 0x1b: switch states, 8 bytes
+SW_LID = 0                                                    # bit in the switch-state bitmap
+
+
+def lid_closed():
+    """True/False from the "Lid Switch" input device, None if there is none or it can't be read.
+    EVIOCGSW returns the kernel's cached switch state; reading /proc/acpi/button/lid instead would
+    evaluate the ACPI _LID method every pass."""
+    for dev in sorted(glob.glob(f"{INPUT_CLASS}/event*")):
+        try:
+            if read_text(f"{dev}/device/name") != "Lid Switch":
+                continue
+            fd = os.open(f"{DEV_INPUT}/{os.path.basename(dev)}", os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                bits = bytearray(8)
+                fcntl.ioctl(fd, EVIOCGSW_8, bits)
+            finally:
+                os.close(fd)
+            return bool(bits[0] & 1 << SW_LID)
+        except OSError:
+            continue
+    return None
 
 
 # --- Firewall: inbound access to the Gairos game server ------------------------------
@@ -340,7 +385,8 @@ class Controller:
         self.live_ec = None       # (time, map with EC_LIVE_REGS) shared by status and failsafe
         self.thresholds = None    # (cpu, gpu) band thresholds, verified by the last guard read
         self.lighting = {"lights": UsbLighting("lights", "light-bar", lightbar, validate_lights, show_lights),
-                         "keyboard": UsbLighting("keyboard", "keyboard", keyboard, validate_keyboard, show_keyboard)}
+                         "keyboard": UsbLighting("keyboard", "keyboard", keyboard, validate_keyboard, show_keyboard,
+                                                 off=KEYBOARD_OFF)}
         self.resume_passes = 0      # passes left that re-send the lighting after a resume
         self.sleep_clock = self._slept()
 
@@ -394,7 +440,9 @@ class Controller:
         return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
 
     def lighting_pass(self):
-        """Send each lighting setting to a controller that is new to us; resend all after a resume."""
+        """Send each lighting setting to a controller that is new to us; resend all after a resume.
+        The keyboard goes dark while the lid is closed."""
+        self.lighting["keyboard"].set_dark(lid_closed() is True)
         slept = self._slept()
         if slept - self.sleep_clock > 1:
             log.info("resumed from sleep; re-sending lighting")

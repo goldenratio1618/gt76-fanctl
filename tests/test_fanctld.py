@@ -294,6 +294,43 @@ class FanctldTest(unittest.TestCase):
         self.c.lighting_pass()
         self.assertEqual(len(keys), 3)
 
+    def test_keyboard_off_while_lid_closed(self):
+        lights, keys = self.fake_lights(), self.fake_keyboard()
+        lid = {"closed": False}
+        self.m.lid_closed = lambda: lid["closed"]
+        off = self.m.keyboard.reports_for(self.m.KEYBOARD_OFF)
+        lid["closed"] = True
+        self.c.lighting_pass()
+        self.assertEqual(keys, [])  # nothing chosen yet: controller left alone even with the lid closed
+
+        self.c.handle({"cmd": "keyboard", "keyboard": {"preset": "chakra"}})
+        self.c.handle({"cmd": "lights", "lights": {"name": "Ocean", "stops": [[0, 0, 255]], "sides": [0, 0, 255]}})
+        self.assertEqual(keys, [off])  # chosen while closed: saved but kept dark
+        self.c.lighting_pass()
+        self.assertEqual(keys, [off])  # not re-sent while nothing changes
+        slept = self.c.sleep_clock
+        self.c._slept = lambda: slept + 30  # resume with the lid still closed
+        self.c.lighting_pass()
+        self.assertEqual(keys, [off, off])
+        self.c.resume_passes = 0
+
+        lid["closed"] = False
+        self.c.lighting_pass()
+        self.assertEqual(keys[-1], self.m.keyboard.preset_reports("chakra"))
+        self.assertEqual(len(keys), 3)
+        self.assertEqual(len(lights), 2)  # light bars: their own choice plus the resume, never turned off
+        lid["closed"] = None  # no lid switch: treated as open
+        self.c.lighting_pass()
+        self.assertEqual(len(keys), 3)
+        self.assertEqual(self.c.handle({"cmd": "status"})["keyboard"]["name"], "chakra")
+
+    def test_lid_switch_missing(self):
+        self.assertIsNone(self.m.lid_closed())
+        d = f"{self.root}/sys/class/input/event0/device"
+        os.makedirs(d)
+        put(f"{d}/name", "Lid Switch\n")  # no /dev/input/event0 to query
+        self.assertIsNone(self.m.lid_closed())
+
     def test_keyboard_validation(self):
         self.fake_keyboard()
         for bad in ({"preset": "nope"}, {"stops": [[0, 0]]}, {"stops": [[0, 0, 256]]}, {"stops": []},
