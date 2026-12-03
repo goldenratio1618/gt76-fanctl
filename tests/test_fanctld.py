@@ -288,7 +288,7 @@ class FanctldTest(unittest.TestCase):
         self.assertEqual(len(shows), 1)
         front, sides, brightness, rear = shows[0]
         self.assertEqual((front[0], front[-1], sides, brightness, rear),
-                         ((0, 0, 255), (0, 255, 255), (0, 0, 255), 128, None))
+                         ((0, 0, 255), (0, 255, 255), (0, 0, 255), 128, 255))
         self.assertEqual(self.m.Controller().lighting["lights"].setting["name"], "Ocean")  # saved for the next boot
 
         self.c.lighting_pass()
@@ -309,9 +309,9 @@ class FanctldTest(unittest.TestCase):
         self.assertEqual(st["lights"]["rear"], 200)
         front, _, _, rear = shows[-1]
         self.assertEqual((front[-1], rear), ((0, 255, 0), 200))  # the front bar is untouched
-        self.c.handle({"cmd": "lights", "lights": green})  # no rear: follows the front bar
-        self.assertIsNone(shows[-1][3])
-        self.assertIsNone(self.m.Controller().lighting["lights"].setting["rear"])
+        self.assertEqual(self.m.Controller().lighting["lights"].setting["rear"], 200)  # saved
+        self.c.handle({"cmd": "lights", "lights": green})  # saved before the rear slider existed
+        self.assertEqual(shows[-1][3], 255)
         for bad in (-1, 256):
             with self.assertRaises(ValueError):
                 self.m.validate_lights(dict(green, rear=bad))

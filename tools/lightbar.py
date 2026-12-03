@@ -21,8 +21,8 @@ Usage:
               [--sides RRGGBB]                  sides default to the first color
   lightbar.py off
   lightbar.py version                           print the controller's firmware version
-Add --brightness 0-255 (default 255) to color/gradient. Add --rear 0-255 to set the rear strip's
-red level; without it the rear strip takes the red of the front bar's right end.
+Add --brightness 0-255 (default 255) and --rear 0-255 (the rear strip's red level, default 255) to
+color/gradient.
 """
 import argparse
 import fcntl
@@ -88,14 +88,10 @@ def gradient(stops, n=FRONT_ZONES):
     return out
 
 
-def rear_level(front, rear):
-    """The rear strip's red level: rear (0-255), or None for the red of the front bar's right end."""
-    return front[-1][0] if rear is None else rear
-
-
-def zone_payload(front, side, rear=None):
-    """Feature report body for a direct write of zones 0-25: 0C 00 N 00, then N x (zone, R, G, B)."""
-    zones = list(front) + [(rear_level(front, rear), 0, 0), side]
+def zone_payload(front, side, rear):
+    """Feature report body for a direct write of zones 0-25: 0C 00 N 00, then N x (zone, R, G, B).
+    rear is the rear strip's red level 0-255."""
+    zones = list(front) + [(rear, 0, 0), side]
     body = [0x0C, 0x00, len(zones), 0x00]
     for i, rgb in enumerate(zones):
         body += [i, *rgb]
@@ -129,7 +125,7 @@ class Controller:
         r = os.read(self.fd, REPORT)
         return f"{r[1]}.{r[0]}"
 
-    def show(self, front, side, brightness=255, rear=None):
+    def show(self, front, side, brightness=255, rear=255):
         self.out(0x51, 0x00, 0xFF, 0xFF, 0x99)  # color scale used by MSI's software
         self.out(0x0C, 0x00, brightness)
         self.feature(zone_payload(front, side, rear))
@@ -143,7 +139,7 @@ def main(argv=None):
     for p in (c, g):
         p.add_argument("--sides", type=parse_color)
         p.add_argument("--brightness", type=int, default=255, choices=range(256), metavar="0-255")
-        p.add_argument("--rear", type=int, choices=range(256), metavar="0-255")
+        p.add_argument("--rear", type=int, default=255, choices=range(256), metavar="0-255")
     sub.add_parser("off")
     sub.add_parser("version")
     a = ap.parse_args(argv)
@@ -159,7 +155,7 @@ def main(argv=None):
         if a.cmd == "version":
             print(ctl.version() or "no reply")
         elif a.cmd == "off":
-            ctl.show([(0, 0, 0)] * FRONT_ZONES, (0, 0, 0))
+            ctl.show([(0, 0, 0)] * FRONT_ZONES, (0, 0, 0), rear=0)
         elif a.cmd == "color":
             ctl.show(gradient([a.color]), a.sides or a.color, a.brightness, a.rear)
         else:

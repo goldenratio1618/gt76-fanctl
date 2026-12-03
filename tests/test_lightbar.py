@@ -28,14 +28,13 @@ class LightbarTest(unittest.TestCase):
 
     def test_zone_payload(self):
         front = [(1, 2, 3)] * (lb.FRONT_ZONES - 1) + [(70, 80, 90)]
-        p = lb.zone_payload(front, (9, 8, 7))
+        p = lb.zone_payload(front, (9, 8, 7), 60)
         self.assertEqual(p[:4], bytes([0x0C, 0x00, 26, 0x00]))
         self.assertEqual(p[4:8], bytes([0, 1, 2, 3]))
-        self.assertEqual(p[-8:], bytes([lb.REAR_ZONE, 70, 0, 0,   # rear follows the right end's red
-                                        lb.SIDE_ZONE, 9, 8, 7]))
+        self.assertEqual(p[-12:], bytes([lb.REAR_ZONE - 1, 70, 80, 90,
+                                         lb.REAR_ZONE, 60, 0, 0,   # red only
+                                         lb.SIDE_ZONE, 9, 8, 7]))
         self.assertLessEqual(len(p), lb.FEATURE)
-        p = lb.zone_payload(front, (9, 8, 7), rear=0)
-        self.assertEqual(p[-8:-4], bytes([lb.REAR_ZONE, 0, 0, 0]))
 
     def test_flash_save_and_reset_refused(self):
         ctl = lb.Controller.__new__(lb.Controller)

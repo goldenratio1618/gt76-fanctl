@@ -273,12 +273,6 @@ class LightsTab(QWidget):
         c.addLayout(bright)
         rear = QHBoxLayout()
         rear.addWidget(QLabel("Rear strip (red only):"))
-        self.rear_follow = QCheckBox("Follow the front bar's right end")
-        self.rear_follow.setToolTip("Ticked, the rear strip takes the red of the front bar's right end.\n"
-                                    "Unticked, the slider sets its level (0 % is off).")
-        self.rear_follow.setChecked(True)
-        self.rear_follow.toggled.connect(self.redraw)
-        rear.addWidget(self.rear_follow)
         self.rear = QSlider(Qt.Orientation.Horizontal)
         self.rear.setRange(0, 255)
         self.rear.setValue(255)
@@ -322,15 +316,9 @@ class LightsTab(QWidget):
         self.remove_stop.setEnabled(len(self.stops) > 1)
         self.swatch(self.sides_button, self.sides)
         self.bright_label.setText(f"{round(self.brightness.value() / 255 * 100)} %")
-        self.rear.setEnabled(not self.rear_follow.isChecked())
-        self.rear_label.setText("" if self.rear_follow.isChecked() else f"{round(self.rear.value() / 255 * 100)} %")
-        front = lightbar.gradient([tuple(c) for c in self.stops])
-        self.preview.set_colors(front, tuple(self.sides), self.brightness.value(),
-                                lightbar.rear_level(front, self.rear_level()))
-
-    def rear_level(self):
-        """The rear strip's red level, or None to follow the front bar's right end."""
-        return None if self.rear_follow.isChecked() else self.rear.value()
+        self.rear_label.setText(f"{round(self.rear.value() / 255 * 100)} %")
+        self.preview.set_colors(lightbar.gradient([tuple(c) for c in self.stops]), tuple(self.sides),
+                                self.brightness.value(), self.rear.value())
 
     def pick(self, rgb, title):
         c = QColorDialog.getColor(QColor(*rgb), self, title)
@@ -363,17 +351,14 @@ class LightsTab(QWidget):
 
     def send(self):
         lights = {"name": self.name, "stops": self.stops, "sides": self.sides,
-                  "brightness": self.brightness.value(), "rear": self.rear_level()}
+                  "brightness": self.brightness.value(), "rear": self.rear.value()}
         self.app_window.send({"cmd": "lights", "lights": lights}, f"Light bars set to {self.name}.")
 
     def load(self, lights):
         if lights:
             self.name, self.stops, self.sides = lights["name"], [list(c) for c in lights["stops"]], list(lights["sides"])
             self.brightness.setValue(lights["brightness"])
-            rear = lights.get("rear")
-            self.rear_follow.setChecked(rear is None)
-            if rear is not None:
-                self.rear.setValue(rear)
+            self.rear.setValue(lights["rear"])
             self.redraw()
 
     def show_status(self, st):

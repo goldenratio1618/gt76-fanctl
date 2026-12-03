@@ -88,9 +88,8 @@ not the EC. It speaks the protocol documented for the MSI GE66 Raider
 is zones 0–23, left to right, the red-only rear strip is zone 24 (it ignores green and blue), and
 both side bars share zone 25. Zones 26–34 are accepted but light nothing.
 
-The app's **Lights** tab has presets and a custom gradient editor. Its **Rear strip** row either lets
-the rear strip take the red of the front bar's right end or sets its red level with a slider (0 %
-turns it off). The service saves the choice to
+The app's **Lights** tab has presets, a custom gradient editor and a **Rear strip** slider for the
+rear strip's red level (0 % turns it off; it stays as set when you switch presets). The service saves the choice to
 `/etc/gt76-fanctl/lights.json` and re-sends it at boot, when the controller reappears, and for
 about 10 s after every resume: the controller loses its colors during sleep without disconnecting.
 
