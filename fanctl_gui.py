@@ -185,16 +185,17 @@ class CurveRow:
 
 
 class LightPreview(QWidget):
-    """Draws the 25 front-bar zones between the two side bars, as the controller will show them, and
-    under them the red-only rear strip, which shows zone 24's red."""
+    """Draws the 24 front-bar zones between the two side bars, as the controller will show them, and
+    under them the red-only rear strip."""
 
     def __init__(self):
         super().__init__()
         self.front, self.sides, self.brightness = [(0, 0, 0)] * lightbar.FRONT_ZONES, (0, 0, 0), 255
+        self.rear = 0
         self.setMinimumHeight(62)
 
-    def set_colors(self, front, sides, brightness):
-        self.front, self.sides, self.brightness = front, sides, brightness
+    def set_colors(self, front, sides, brightness, rear):
+        self.front, self.sides, self.brightness, self.rear = front, sides, brightness, rear
         self.update()
 
     def paintEvent(self, _):
@@ -215,7 +216,7 @@ class LightPreview(QWidget):
         for i, c in enumerate(self.front):
             p.setBrush(col(c))
             p.drawRect(QRectF(x0 + i * zw, h / 2 - 11, zw + 0.5, 14))
-        p.setBrush(col((self.front[lightbar.REAR_ZONE][0], 0, 0)))
+        p.setBrush(col((self.rear, 0, 0)))
         p.drawRoundedRect(QRectF(x0 + (x1 - x0) * 0.3, h - gap - 6, (x1 - x0) * 0.4, 5), 2, 2)
 
 
@@ -273,8 +274,8 @@ class LightsTab(QWidget):
         rear = QHBoxLayout()
         rear.addWidget(QLabel("Rear strip (red only):"))
         self.rear_follow = QCheckBox("Follow the front bar's right end")
-        self.rear_follow.setToolTip("The rear strip is wired to the red of the front bar's rightmost zone.\n"
-                                    "Unticked, the slider sets it instead, which also changes that zone's red.")
+        self.rear_follow.setToolTip("Ticked, the rear strip takes the red of the front bar's right end.\n"
+                                    "Unticked, the slider sets its level (0 % is off).")
         self.rear_follow.setChecked(True)
         self.rear_follow.toggled.connect(self.redraw)
         rear.addWidget(self.rear_follow)
@@ -323,11 +324,12 @@ class LightsTab(QWidget):
         self.bright_label.setText(f"{round(self.brightness.value() / 255 * 100)} %")
         self.rear.setEnabled(not self.rear_follow.isChecked())
         self.rear_label.setText("" if self.rear_follow.isChecked() else f"{round(self.rear.value() / 255 * 100)} %")
-        front = lightbar.with_rear(lightbar.gradient([tuple(c) for c in self.stops]), self.rear_level())
-        self.preview.set_colors(front, tuple(self.sides), self.brightness.value())
+        front = lightbar.gradient([tuple(c) for c in self.stops])
+        self.preview.set_colors(front, tuple(self.sides), self.brightness.value(),
+                                lightbar.rear_level(front, self.rear_level()))
 
     def rear_level(self):
-        """The rear strip's red level, or None to let it follow zone 24."""
+        """The rear strip's red level, or None to follow the front bar's right end."""
         return None if self.rear_follow.isChecked() else self.rear.value()
 
     def pick(self, rgb, title):

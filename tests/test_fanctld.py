@@ -257,7 +257,7 @@ class FanctldTest(unittest.TestCase):
 
         class FakeCtl:
             def __init__(self, path): pass
-            def show(self, front, sides, brightness): shows.append((front, sides, brightness))
+            def show(self, front, sides, brightness, rear): shows.append((front, sides, brightness, rear))
             def close(self): pass
         lb.find_device = lambda: "/dev/hidraw2"
         lb.device_identity = lambda path: self.light_ident
@@ -286,8 +286,9 @@ class FanctldTest(unittest.TestCase):
                                                         "sides": [0, 0, 255], "brightness": 128}})
         self.assertEqual(st["lights"]["name"], "Ocean")
         self.assertEqual(len(shows), 1)
-        front, sides, brightness = shows[0]
-        self.assertEqual((front[0], front[-1], sides, brightness), ((0, 0, 255), (0, 255, 255), (0, 0, 255), 128))
+        front, sides, brightness, rear = shows[0]
+        self.assertEqual((front[0], front[-1], sides, brightness, rear),
+                         ((0, 0, 255), (0, 255, 255), (0, 0, 255), 128, None))
         self.assertEqual(self.m.Controller().lighting["lights"].setting["name"], "Ocean")  # saved for the next boot
 
         self.c.lighting_pass()
@@ -306,11 +307,10 @@ class FanctldTest(unittest.TestCase):
         green = {"name": "Green", "stops": [[0, 255, 0]], "sides": [0, 255, 0]}
         st = self.c.handle({"cmd": "lights", "lights": dict(green, rear=200)})
         self.assertEqual(st["lights"]["rear"], 200)
-        front, _, _ = shows[-1]
-        self.assertEqual(front[self.m.lightbar.REAR_ZONE], (200, 255, 0))  # only zone 24's red replaced
-        self.assertEqual(front[self.m.lightbar.REAR_ZONE - 1], (0, 255, 0))
+        front, _, _, rear = shows[-1]
+        self.assertEqual((front[-1], rear), ((0, 255, 0), 200))  # the front bar is untouched
         self.c.handle({"cmd": "lights", "lights": green})  # no rear: follows the front bar
-        self.assertEqual(shows[-1][0][self.m.lightbar.REAR_ZONE], (0, 255, 0))
+        self.assertIsNone(shows[-1][3])
         self.assertIsNone(self.m.Controller().lighting["lights"].setting["rear"])
         for bad in (-1, 256):
             with self.assertRaises(ValueError):

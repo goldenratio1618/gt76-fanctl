@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Set the GT76's light bars (front bar and side bars) from Linux.
+"""Set the GT76's light bars (front bar, side bars and rear strip) from Linux.
 
 The bars are driven by a SteelSeries USB lighting controller (USB 1038:1130), not the EC. It speaks
 the protocol documented for the MSI GE66 Raider's light bar
 (https://github.com/Negraldi/ge66-lighting, docs/PROTOCOL.md). Zones measured on this machine:
 
-    zones 0-24  front bar, left to right (each about 4 % of the bar)
-    zone  24    also drives the rear strip, which is red-only: it glows with zone 24's red level
-                and ignores its green and blue
+    zones 0-23  front bar, left to right (each about 4 % of the bar)
+    zone  24    rear strip, red-only: it shows the zone's red level and ignores green and blue
     zone  25    both side bars (one zone; they always show the same color)
     zones 26-34 accepted by the controller but not connected to any LEDs
 
@@ -23,7 +22,7 @@ Usage:
   lightbar.py off
   lightbar.py version                           print the controller's firmware version
 Add --brightness 0-255 (default 255) to color/gradient. Add --rear 0-255 to set the rear strip's
-red level on its own (it replaces zone 24's red); without it the rear strip follows zone 24.
+red level; without it the rear strip takes the red of the front bar's right end.
 """
 import argparse
 import fcntl
@@ -34,9 +33,9 @@ import sys
 import time
 
 USB_ID = "HID_ID=0003:00001038:00001130"
-FRONT_ZONES = 25
+FRONT_ZONES = 24     # zones 0-23
+REAR_ZONE = 24       # red-only
 SIDE_ZONE = 25
-REAR_ZONE = 24       # its red channel also drives the red-only rear strip
 REPORT = 64         # output report size
 FEATURE = 524        # feature report size
 FORBIDDEN = {(0x09, 0x00), (0xF1, 0x00)}  # save to flash, reset controller
@@ -89,19 +88,14 @@ def gradient(stops, n=FRONT_ZONES):
     return out
 
 
-def with_rear(front, rear):
-    """front with zone 24's red set to rear (0-255), the rear strip's level; None leaves it alone."""
-    if rear is None:
-        return list(front)
-    front = list(front)
-    _, g, b = front[REAR_ZONE]
-    front[REAR_ZONE] = (rear, g, b)
-    return front
+def rear_level(front, rear):
+    """The rear strip's red level: rear (0-255), or None for the red of the front bar's right end."""
+    return front[-1][0] if rear is None else rear
 
 
-def zone_payload(front, side):
+def zone_payload(front, side, rear=None):
     """Feature report body for a direct write of zones 0-25: 0C 00 N 00, then N x (zone, R, G, B)."""
-    zones = list(front) + [side]
+    zones = list(front) + [(rear_level(front, rear), 0, 0), side]
     body = [0x0C, 0x00, len(zones), 0x00]
     for i, rgb in enumerate(zones):
         body += [i, *rgb]
@@ -135,10 +129,10 @@ class Controller:
         r = os.read(self.fd, REPORT)
         return f"{r[1]}.{r[0]}"
 
-    def show(self, front, side, brightness=255):
+    def show(self, front, side, brightness=255, rear=None):
         self.out(0x51, 0x00, 0xFF, 0xFF, 0x99)  # color scale used by MSI's software
         self.out(0x0C, 0x00, brightness)
-        self.feature(zone_payload(front, side))
+        self.feature(zone_payload(front, side, rear))
 
 
 def main(argv=None):
@@ -167,9 +161,9 @@ def main(argv=None):
         elif a.cmd == "off":
             ctl.show([(0, 0, 0)] * FRONT_ZONES, (0, 0, 0))
         elif a.cmd == "color":
-            ctl.show(with_rear(gradient([a.color]), a.rear), a.sides or a.color, a.brightness)
+            ctl.show(gradient([a.color]), a.sides or a.color, a.brightness, a.rear)
         else:
-            ctl.show(with_rear(gradient(a.colors), a.rear), a.sides or a.colors[0], a.brightness)
+            ctl.show(gradient(a.colors), a.sides or a.colors[0], a.brightness, a.rear)
     finally:
         ctl.close()
 

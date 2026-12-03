@@ -23,22 +23,19 @@ class LightbarTest(unittest.TestCase):
         self.assertEqual(len(g), lb.FRONT_ZONES)
         self.assertEqual((g[0], g[-1]), ((255, 0, 0), (0, 0, 255)))
         g3 = lb.gradient([(0, 0, 0), (200, 0, 0), (0, 0, 0)])
-        self.assertEqual(g3[12], (200, 0, 0))  # middle stop lands on the middle zone
-
-    def test_with_rear_sets_only_zone_24_red(self):
-        front = lb.gradient([(0, 255, 0)])
-        out = lb.with_rear(front, 128)
-        self.assertEqual(out[lb.REAR_ZONE], (128, 255, 0))
-        self.assertEqual(out[:lb.REAR_ZONE], front[:lb.REAR_ZONE])
-        self.assertEqual(front[lb.REAR_ZONE], (0, 255, 0))  # input untouched
-        self.assertEqual(lb.with_rear(front, None), front)
+        mid = lb.FRONT_ZONES // 2
+        self.assertGreater(min(g3[mid - 1][0], g3[mid][0]), 190)  # middle stop lands mid-bar
 
     def test_zone_payload(self):
-        p = lb.zone_payload([(1, 2, 3)] * lb.FRONT_ZONES, (9, 8, 7))
+        front = [(1, 2, 3)] * (lb.FRONT_ZONES - 1) + [(70, 80, 90)]
+        p = lb.zone_payload(front, (9, 8, 7))
         self.assertEqual(p[:4], bytes([0x0C, 0x00, 26, 0x00]))
         self.assertEqual(p[4:8], bytes([0, 1, 2, 3]))
-        self.assertEqual(p[-4:], bytes([lb.SIDE_ZONE, 9, 8, 7]))
+        self.assertEqual(p[-8:], bytes([lb.REAR_ZONE, 70, 0, 0,   # rear follows the right end's red
+                                        lb.SIDE_ZONE, 9, 8, 7]))
         self.assertLessEqual(len(p), lb.FEATURE)
+        p = lb.zone_payload(front, (9, 8, 7), rear=0)
+        self.assertEqual(p[-8:-4], bytes([lb.REAR_ZONE, 0, 0, 0]))
 
     def test_flash_save_and_reset_refused(self):
         ctl = lb.Controller.__new__(lb.Controller)
