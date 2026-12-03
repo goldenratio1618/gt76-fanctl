@@ -25,6 +25,14 @@ class LightbarTest(unittest.TestCase):
         g3 = lb.gradient([(0, 0, 0), (200, 0, 0), (0, 0, 0)])
         self.assertEqual(g3[12], (200, 0, 0))  # middle stop lands on the middle zone
 
+    def test_with_rear_sets_only_zone_24_red(self):
+        front = lb.gradient([(0, 255, 0)])
+        out = lb.with_rear(front, 128)
+        self.assertEqual(out[lb.REAR_ZONE], (128, 255, 0))
+        self.assertEqual(out[:lb.REAR_ZONE], front[:lb.REAR_ZONE])
+        self.assertEqual(front[lb.REAR_ZONE], (0, 255, 0))  # input untouched
+        self.assertEqual(lb.with_rear(front, None), front)
+
     def test_zone_payload(self):
         p = lb.zone_payload([(1, 2, 3)] * lb.FRONT_ZONES, (9, 8, 7))
         self.assertEqual(p[:4], bytes([0x0C, 0x00, 26, 0x00]))

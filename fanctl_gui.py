@@ -185,12 +185,13 @@ class CurveRow:
 
 
 class LightPreview(QWidget):
-    """Draws the 25 front-bar zones between the two side bars, as the controller will show them."""
+    """Draws the 25 front-bar zones between the two side bars, as the controller will show them, and
+    under them the red-only rear strip, which shows zone 24's red."""
 
     def __init__(self):
         super().__init__()
         self.front, self.sides, self.brightness = [(0, 0, 0)] * lightbar.FRONT_ZONES, (0, 0, 0), 255
-        self.setMinimumHeight(54)
+        self.setMinimumHeight(62)
 
     def set_colors(self, front, sides, brightness):
         self.front, self.sides, self.brightness = front, sides, brightness
@@ -213,7 +214,9 @@ class LightPreview(QWidget):
         zw = (x1 - x0) / len(self.front)
         for i, c in enumerate(self.front):
             p.setBrush(col(c))
-            p.drawRect(QRectF(x0 + i * zw, h / 2 - 7, zw + 0.5, 14))
+            p.drawRect(QRectF(x0 + i * zw, h / 2 - 11, zw + 0.5, 14))
+        p.setBrush(col((self.front[lightbar.REAR_ZONE][0], 0, 0)))
+        p.drawRoundedRect(QRectF(x0 + (x1 - x0) * 0.3, h - gap - 6, (x1 - x0) * 0.4, 5), 2, 2)
 
 
 class LightsTab(QWidget):
@@ -267,6 +270,23 @@ class LightsTab(QWidget):
         bright.addWidget(self.brightness, 1)
         bright.addWidget(self.bright_label)
         c.addLayout(bright)
+        rear = QHBoxLayout()
+        rear.addWidget(QLabel("Rear strip (red only):"))
+        self.rear_follow = QCheckBox("Follow the front bar's right end")
+        self.rear_follow.setToolTip("The rear strip is wired to the red of the front bar's rightmost zone.\n"
+                                    "Unticked, the slider sets it instead, which also changes that zone's red.")
+        self.rear_follow.setChecked(True)
+        self.rear_follow.toggled.connect(self.redraw)
+        rear.addWidget(self.rear_follow)
+        self.rear = QSlider(Qt.Orientation.Horizontal)
+        self.rear.setRange(0, 255)
+        self.rear.setValue(255)
+        self.rear.valueChanged.connect(self.redraw)
+        self.rear_label = QLabel()
+        self.rear_label.setMinimumWidth(44)
+        rear.addWidget(self.rear, 1)
+        rear.addWidget(self.rear_label)
+        c.addLayout(rear)
         self.preview = LightPreview()
         c.addWidget(self.preview)
         apply = QPushButton("Apply colors")
@@ -301,8 +321,14 @@ class LightsTab(QWidget):
         self.remove_stop.setEnabled(len(self.stops) > 1)
         self.swatch(self.sides_button, self.sides)
         self.bright_label.setText(f"{round(self.brightness.value() / 255 * 100)} %")
-        self.preview.set_colors(lightbar.gradient([tuple(c) for c in self.stops]), tuple(self.sides),
-                                self.brightness.value())
+        self.rear.setEnabled(not self.rear_follow.isChecked())
+        self.rear_label.setText("" if self.rear_follow.isChecked() else f"{round(self.rear.value() / 255 * 100)} %")
+        front = lightbar.with_rear(lightbar.gradient([tuple(c) for c in self.stops]), self.rear_level())
+        self.preview.set_colors(front, tuple(self.sides), self.brightness.value())
+
+    def rear_level(self):
+        """The rear strip's red level, or None to let it follow zone 24."""
+        return None if self.rear_follow.isChecked() else self.rear.value()
 
     def pick(self, rgb, title):
         c = QColorDialog.getColor(QColor(*rgb), self, title)
@@ -335,13 +361,17 @@ class LightsTab(QWidget):
 
     def send(self):
         lights = {"name": self.name, "stops": self.stops, "sides": self.sides,
-                  "brightness": self.brightness.value()}
+                  "brightness": self.brightness.value(), "rear": self.rear_level()}
         self.app_window.send({"cmd": "lights", "lights": lights}, f"Light bars set to {self.name}.")
 
     def load(self, lights):
         if lights:
             self.name, self.stops, self.sides = lights["name"], [list(c) for c in lights["stops"]], list(lights["sides"])
             self.brightness.setValue(lights["brightness"])
+            rear = lights.get("rear")
+            self.rear_follow.setChecked(rear is None)
+            if rear is not None:
+                self.rear.setValue(rear)
             self.redraw()
 
     def show_status(self, st):

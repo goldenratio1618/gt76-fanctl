@@ -301,6 +301,21 @@ class FanctldTest(unittest.TestCase):
         self.c.lighting_pass()
         self.assertEqual(len(shows), 2 + self.m.RESUME_PASSES)
 
+    def test_lights_rear_strip_level(self):
+        shows = self.fake_lights()
+        green = {"name": "Green", "stops": [[0, 255, 0]], "sides": [0, 255, 0]}
+        st = self.c.handle({"cmd": "lights", "lights": dict(green, rear=200)})
+        self.assertEqual(st["lights"]["rear"], 200)
+        front, _, _ = shows[-1]
+        self.assertEqual(front[self.m.lightbar.REAR_ZONE], (200, 255, 0))  # only zone 24's red replaced
+        self.assertEqual(front[self.m.lightbar.REAR_ZONE - 1], (0, 255, 0))
+        self.c.handle({"cmd": "lights", "lights": green})  # no rear: follows the front bar
+        self.assertEqual(shows[-1][0][self.m.lightbar.REAR_ZONE], (0, 255, 0))
+        self.assertIsNone(self.m.Controller().lighting["lights"].setting["rear"])
+        for bad in (-1, 256):
+            with self.assertRaises(ValueError):
+                self.m.validate_lights(dict(green, rear=bad))
+
     def test_keyboard_saved_and_resent_independently(self):
         lights, keys = self.fake_lights(), self.fake_keyboard()
         self.c.lighting_pass()

@@ -85,9 +85,13 @@ oscillate. Ubuntu's `thermald` can silently reset PL1, so masking it is recommen
 The front and side light bars are on a SteelSeries USB lighting controller (USB `1038:1130`), not
 the EC. It speaks the protocol documented for the MSI GE66 Raider
 ([Negraldi/ge66-lighting](https://github.com/Negraldi/ge66-lighting)). On this machine the front bar
-is zones 0–24, left to right, and both side bars share zone 25.
+is zones 0–24, left to right, and both side bars share zone 25. The red-only rear strip is wired to
+zone 24's red channel, so it glows red whenever the front bar's rightmost zone has any red in it.
+Zones 26–34 are accepted but light nothing.
 
-The app's **Lights** tab has presets and a custom gradient editor. The service saves the choice to
+The app's **Lights** tab has presets and a custom gradient editor. Its **Rear strip** row either lets
+the rear strip follow the front bar's right end or sets its red level with a slider (0 % turns it
+off); the slider replaces zone 24's red, so that zone's color shifts slightly. The service saves the choice to
 `/etc/gt76-fanctl/lights.json` and re-sends it at boot, when the controller reappears, and for
 about 10 s after every resume: the controller loses its colors during sleep without disconnecting.
 
@@ -98,6 +102,7 @@ udev rule giving the logged-in user access, so no root is needed:
 python3 tools/lightbar.py color 00aaff                       # one color everywhere
 python3 tools/lightbar.py gradient ff0000 00ff00 0000ff --sides ffffff --brightness 128
 python3 tools/lightbar.py off
+python3 tools/lightbar.py color 00ff00 --rear 0                # green bars, rear strip off
 ```
 
 Colors are live only. The tool never sends the controller's save-to-flash or reset commands, so a

@@ -6,6 +6,8 @@ the protocol documented for the MSI GE66 Raider's light bar
 (https://github.com/Negraldi/ge66-lighting, docs/PROTOCOL.md). Zones measured on this machine:
 
     zones 0-24  front bar, left to right (each about 4 % of the bar)
+    zone  24    also drives the rear strip, which is red-only: it glows with zone 24's red level
+                and ignores its green and blue
     zone  25    both side bars (one zone; they always show the same color)
     zones 26-34 accepted by the controller but not connected to any LEDs
 
@@ -20,7 +22,8 @@ Usage:
               [--sides RRGGBB]                  sides default to the first color
   lightbar.py off
   lightbar.py version                           print the controller's firmware version
-Add --brightness 0-255 (default 255) to color/gradient.
+Add --brightness 0-255 (default 255) to color/gradient. Add --rear 0-255 to set the rear strip's
+red level on its own (it replaces zone 24's red); without it the rear strip follows zone 24.
 """
 import argparse
 import fcntl
@@ -33,7 +36,8 @@ import time
 USB_ID = "HID_ID=0003:00001038:00001130"
 FRONT_ZONES = 25
 SIDE_ZONE = 25
-REPORT = 64          # output report size
+REAR_ZONE = 24       # its red channel also drives the red-only rear strip
+REPORT = 64         # output report size
 FEATURE = 524        # feature report size
 FORBIDDEN = {(0x09, 0x00), (0xF1, 0x00)}  # save to flash, reset controller
 
@@ -83,6 +87,16 @@ def gradient(stops, n=FRONT_ZONES):
         f = pos - k
         out.append(tuple(round(a + (b - a) * f) for a, b in zip(stops[k], stops[k + 1])))
     return out
+
+
+def with_rear(front, rear):
+    """front with zone 24's red set to rear (0-255), the rear strip's level; None leaves it alone."""
+    if rear is None:
+        return list(front)
+    front = list(front)
+    _, g, b = front[REAR_ZONE]
+    front[REAR_ZONE] = (rear, g, b)
+    return front
 
 
 def zone_payload(front, side):
@@ -135,6 +149,7 @@ def main(argv=None):
     for p in (c, g):
         p.add_argument("--sides", type=parse_color)
         p.add_argument("--brightness", type=int, default=255, choices=range(256), metavar="0-255")
+        p.add_argument("--rear", type=int, choices=range(256), metavar="0-255")
     sub.add_parser("off")
     sub.add_parser("version")
     a = ap.parse_args(argv)
@@ -152,9 +167,9 @@ def main(argv=None):
         elif a.cmd == "off":
             ctl.show([(0, 0, 0)] * FRONT_ZONES, (0, 0, 0))
         elif a.cmd == "color":
-            ctl.show(gradient([a.color]), a.sides or a.color, a.brightness)
+            ctl.show(with_rear(gradient([a.color]), a.rear), a.sides or a.color, a.brightness)
         else:
-            ctl.show(gradient(a.colors), a.sides or a.colors[0], a.brightness)
+            ctl.show(with_rear(gradient(a.colors), a.rear), a.sides or a.colors[0], a.brightness)
     finally:
         ctl.close()
 

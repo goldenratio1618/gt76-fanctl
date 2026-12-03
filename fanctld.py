@@ -10,7 +10,8 @@ Clients (the GUI) talk to it over a Unix socket, one JSON object per line:
   {"cmd": "delete_mode", "name": "travel"}
 Two modes are built in: "factory" (read-only) and "default" (applied at every boot; saving
 over it changes the boot settings; it can't be deleted).
-  {"cmd": "lights", "lights": {"name", "stops", "sides", "brightness"}}   (saved; null = leave alone)
+  {"cmd": "lights", "lights": {"name", "stops", "sides", "brightness", "rear"}}   (saved; null = leave alone;
+      rear is the rear strip's red level 0-255, or null to let it follow the front bar's zone 24)
   {"cmd": "keyboard", "keyboard": {"preset": name} or {"name", "stops"}}   (saved; null = leave alone)
   {"cmd": "game_port", "open": true|false}   (ufw rule letting the home subnet reach the Gairos server)
 Every hardware write is validated here. A background loop re-applies the requested
@@ -215,8 +216,13 @@ def validate_lights(l):
     brightness = int(l.get("brightness", 255))
     if not 0 <= brightness <= 255:
         raise ValueError("brightness must be 0..255")
+    rear = l.get("rear")
+    if rear is not None:
+        rear = int(rear)
+        if not 0 <= rear <= 255:
+            raise ValueError("rear must be 0..255 or null")
     return {"name": str(l.get("name", "Custom"))[:40], "stops": stops, "sides": rgb(l["sides"]),
-            "brightness": brightness}
+            "brightness": brightness, "rear": rear}
 
 
 def validate_keyboard(k):
@@ -233,7 +239,8 @@ def validate_keyboard(k):
 def show_lights(tool, path, l):
     ctl = tool.Controller(path)
     try:
-        ctl.show(tool.gradient([tuple(c) for c in l["stops"]]), tuple(l["sides"]), l["brightness"])
+        front = tool.with_rear(tool.gradient([tuple(c) for c in l["stops"]]), l.get("rear"))
+        ctl.show(front, tuple(l["sides"]), l["brightness"])
     finally:
         ctl.close()
 
