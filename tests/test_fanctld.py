@@ -5,7 +5,9 @@ Run: python3 -m unittest discover -s tests
 """
 import importlib.util
 import json
+import math
 import os
+import random
 import shutil
 import socket
 import tempfile
@@ -60,6 +62,12 @@ class FanctldTest(unittest.TestCase):
                         ("constraint_1_power_limit_uw", 300000000), ("energy_uj", 1000000),
                         ("max_energy_range_uj", 262143328850)):
             put(f"{rapl}/{name}", str(v))
+        self.hwmon = f"{self.root}/sys/class/hwmon/hwmon3"
+        os.makedirs(self.hwmon)
+        put(f"{self.hwmon}/name", "coretemp\n")
+        for i, (label, c) in enumerate((("Package id 0", 50), ("Core 0", 48), ("Core 1", 50)), start=1):
+            put(f"{self.hwmon}/temp{i}_label", label + "\n")
+            put(f"{self.hwmon}/temp{i}_input", c * 1000)
         self.ecdir = f"{self.root}/sys/devices/platform/msi-ec/debug"
         os.makedirs(self.ecdir)
         self.ec = bytearray(EC)
@@ -421,6 +429,123 @@ open({rules!r}, "w").write(text)
             self.c.handle({"cmd": "game_port", "open": True})
         os.remove(rules)
         self.assertIsNone(self.c.handle({"cmd": "status"})["game_port"]["open"])
+
+    # --- Temperature control ---
+    def cap(self):
+        return self.sysint("devices/system/cpu/cpu0/cpufreq/scaling_max_freq") // 1000
+
+    def simulate(self, seconds, load=True, plant=None):
+        """Run temperature control against a model CPU: full load heats ~4.5 C per 100 MHz (76 C at
+        3.8 GHz, as in the post-repaste sweep), 40 % of the rise through the die within ~1.5 s and
+        60 % through the heatsink over ~2 min; readings are whole degrees with +-1.5 C noise.
+        Returns [(time, reading C, cap MHz)] at every 0.5 s decision."""
+        p = plant if plant is not None else self.plant
+        rapl = f"{self.root}/sys/class/powercap/intel-rapl:0"
+        out = []
+        for _ in range(int(seconds / self.m.GOVERN_INTERVAL)):
+            dt = self.m.GOVERN_INTERVAL
+            p["t"] += dt
+            rise = (76 + 0.045 * (self.cap() - 3800) - 35) if load else 10
+            p["fast"] += (0.4 * rise - p["fast"]) * (1 - math.exp(-dt / 1.5))
+            p["slow"] += (0.6 * rise - p["slow"]) * (1 - math.exp(-dt / 120))
+            reading = round(35 + p["fast"] + p["slow"] + p["rng"].uniform(-1.5, 1.5))
+            put(f"{self.hwmon}/temp1_input", reading * 1000)
+            p["energy"] += round((0.03 * self.cap() if load else 10) * dt * 1e6)  # ~110-145 W loaded
+            put(f"{rapl}/energy_uj", p["energy"])
+            self.c.govern_once()
+            out.append((p["t"], reading, self.cap()))
+        return out
+
+    def start_plant(self):
+        self.plant = {"t": 1000.0, "fast": 6.0, "slow": 9.0, "energy": 1_000_000, "rng": random.Random(7)}
+        patch = mock.patch.object(self.m.time, "monotonic", lambda: self.plant["t"])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_temp_control_settles_without_hunting(self):
+        self.start_plant()
+        self.c.handle({"cmd": "apply", "settings": {"temp_control": True, "temp_target_c": 85,
+                                                    "min_clock_mhz": 3000, "max_clock_mhz": 4800}})
+        self.assertEqual(self.cap(), 4800)  # switched on: starts at the ceiling
+        trace = self.simulate(20 * 60)
+        self.assertLess(max(r for _, r, _ in trace), 85 + 10)  # load-start overshoot stays brief and bounded
+        last = [x for x in trace if x[0] > trace[-1][0] - 8 * 60]
+        caps = {c for _, _, c in last}
+        self.assertLessEqual(max(caps) - min(caps), 100, caps)  # settled: at most one step of dither
+        mean = sum(r for _, r, _ in last) / len(last)
+        self.assertTrue(85 - 4 <= mean <= 85 + 1, mean)
+        self.assertEqual(self.c.handle({"cmd": "status"})["hw"]["max_clock_mhz"], self.cap())
+
+        # A pause doesn't raise the cap, so the next load starts at the settled clock
+        settled = self.cap()
+        self.simulate(5 * 60, load=False)
+        self.assertEqual(self.cap(), settled)
+        self.assertEqual(self.c.temp_state, "light load, holding")
+
+    def test_temp_control_floor_and_ceiling(self):
+        self.start_plant()
+        self.c.handle({"cmd": "apply", "settings": {"temp_control": True, "temp_target_c": 60,
+                                                    "min_clock_mhz": 3500, "max_clock_mhz": 4100}})
+        self.simulate(3 * 60)
+        self.assertEqual(self.cap(), 3500)   # target unreachable: stops at the floor
+        self.assertEqual(self.c.temp_state, "at floor")
+        self.c.handle({"cmd": "apply", "settings": {"temp_target_c": 94}})
+        self.assertEqual(self.cap(), 3500)   # still on: keeps its cap, then climbs slowly
+        trace = self.simulate(10 * 60)
+        self.assertEqual(self.cap(), 4100)   # target never reached: rises to the ceiling, 100 MHz per 15 s
+        rises = [b - a for (_, _, a), (_, _, b) in zip(trace, trace[1:]) if b > a]
+        self.assertEqual(set(rises), {100})
+        self.assertEqual(self.c.temp_state, "at ceiling")
+        self.c.handle({"cmd": "apply", "settings": {"max_clock_mhz": 3800}})
+        self.assertEqual(self.cap(), 3800)   # a lower ceiling applies at once
+
+    def test_temp_control_off_is_a_fixed_cap(self):
+        self.start_plant()
+        self.c.handle({"cmd": "apply", "settings": {"temp_control": True, "temp_target_c": 70,
+                                                    "max_clock_mhz": 4800, "min_clock_mhz": 3000}})
+        self.simulate(30)
+        self.assertLess(self.cap(), 4800)
+        put(f"{self.root}/sys/devices/system/cpu/cpu1/cpufreq/scaling_max_freq", "5300000")
+        self.c.enforce_once()   # drift is measured against the chosen cap, not the ceiling
+        self.assertEqual(self.sysint("devices/system/cpu/cpu1/cpufreq/scaling_max_freq") // 1000, self.cap())
+        st = self.c.handle({"cmd": "apply", "settings": {"temp_control": False}})
+        self.assertEqual(self.cap(), 4800)
+        self.assertIsNone(st["hw"]["temp_control"])
+        self.simulate(30)
+        self.assertEqual(self.cap(), 4800)   # untouched while off
+        self.c.enforce_once()
+        self.assertEqual(self.cap(), 4800)
+
+    def test_temp_control_without_sensor_holds(self):
+        shutil.rmtree(self.hwmon)
+        self.c.handle({"cmd": "apply", "settings": {"temp_control": True, "max_clock_mhz": 4400}})
+        self.c.govern_once()
+        st = self.c.handle({"cmd": "status"})
+        self.assertEqual((st["hw"]["temp_control"], st["hw"]["hottest_c"]), ("no temperature sensor", None))
+        self.assertEqual(self.cap(), 4400)
+
+    def test_temp_control_validation(self):
+        good = dict(self.m.INITIAL_DEFAULTS)
+        for bad in ({"temp_control": "yes"}, {"temp_target_c": 59}, {"temp_target_c": 95},
+                    {"min_clock_mhz": 3050}, {"min_clock_mhz": 900},
+                    {"temp_control": True, "min_clock_mhz": 4000, "max_clock_mhz": 3900}):
+            with self.assertRaises(ValueError, msg=bad):
+                self.c.validate(dict(good, **bad))
+        # Off, the floor isn't used, so it may sit above the cap
+        self.c.validate(dict(good, temp_control=False, min_clock_mhz=4000, max_clock_mhz=3900))
+
+    def test_settings_saved_before_temp_control_get_it_on(self):
+        old = {k: v for k, v in self.m.INITIAL_DEFAULTS.items() if k not in self.m.TEMP_CONTROL_ON}
+        os.makedirs(f"{self.root}/etc", exist_ok=True)
+        for name, data in (("defaults.json", dict(old, max_clock_mhz=4400)),
+                           ("modes.json", {"travel": dict(old, max_clock_mhz=3700)})):
+            with open(f"{self.root}/etc/{name}", "w") as f:
+                json.dump(data, f)
+        c = self.m.Controller()
+        for s in (c.defaults, c.modes["travel"]):
+            self.assertEqual({k: s[k] for k in self.m.TEMP_CONTROL_ON}, self.m.TEMP_CONTROL_ON)
+        self.assertEqual(c.modes["travel"]["max_clock_mhz"], 3700)
+        self.assertFalse(c.all_modes()["factory"]["temp_control"])
 
     def test_socket_roundtrip(self):
         self.m.SOCKET_GROUP = ""

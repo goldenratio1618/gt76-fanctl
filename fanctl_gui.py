@@ -14,7 +14,8 @@ import sys
 from PyQt6.QtCore import QRectF, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QPainter
 from PyQt6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
+    QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox,
+    QHBoxLayout,
     QInputDialog, QLabel, QMainWindow, QMessageBox, QPushButton, QRadioButton, QScrollArea, QSlider,
     QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -22,6 +23,7 @@ from PyQt6.QtWidgets import (
 SOCKET_PATH = os.environ.get("FANCTL_SOCKET", "/run/gt76-fanctl.sock")
 CLOCK_MIN_MHZ = 1000
 PL1_MIN_W, PL1_MAX_W = 30, 250   # the service's accepted PL1 range
+TEMP_TARGET_MIN_C, TEMP_TARGET_MAX_C = 60, 94   # the service's accepted temperature targets
 BANDS = 7
 FACTORY_MODE, DEFAULT_MODE = "factory", "default"   # built-in modes (see fanctld.py)
 MODE_LABELS = {FACTORY_MODE: "factory (read-only)", DEFAULT_MODE: "default (applied at boot)"}
@@ -569,7 +571,8 @@ class Window(QMainWindow):
         clock = QFrame()
         clock.setFrameShape(QFrame.Shape.StyledPanel)
         h = QGridLayout(clock)
-        h.addWidget(QLabel("Max CPU clock (all cores):"), 0, 0)
+        self.clock_title = QLabel()
+        h.addWidget(self.clock_title, 0, 0)
         self.clock_slider = QSlider(Qt.Orientation.Horizontal)
         self.clock_slider.setRange(CLOCK_MIN_MHZ // 100, 53)
         self.clock_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
@@ -595,9 +598,33 @@ class Window(QMainWindow):
         power.addWidget(self.pl1_auto)
         power.addStretch()
         h.addLayout(power, 1, 1)
+        self.temp_control = QCheckBox("Temperature control:")
+        self.temp_control.setToolTip(
+            "Instead of a fixed clock, move the clock cap (all cores) in 0.1 GHz steps to keep the hottest core "
+            "near the target: down within seconds when it is too hot, up slowly while the CPU is busy and cooler. "
+            "The clock slider above becomes the ceiling. Unticked, the clock is fixed at the slider.")
+        self.temp_control.toggled.connect(self.update_clock_label)
+        self.temp_target = QSpinBox()
+        self.temp_target.setRange(TEMP_TARGET_MIN_C, TEMP_TARGET_MAX_C)
+        self.temp_target.setSuffix(" °C")
+        self.min_clock = QDoubleSpinBox()
+        self.min_clock.setDecimals(1)
+        self.min_clock.setSingleStep(0.1)
+        self.min_clock.setMinimum(CLOCK_MIN_MHZ / 1000)
+        self.min_clock.setSuffix(" GHz")
+        self.min_clock.setToolTip("The lowest clock temperature control may choose.")
+        temp = QHBoxLayout()
+        for w in (QLabel("hold the hottest core at"), self.temp_target, QLabel("with a clock of at least"),
+                  self.min_clock):
+            temp.addWidget(w)
+        temp.addStretch()
+        h.addWidget(self.temp_control, 2, 0)
+        h.addLayout(temp, 2, 1)
+        self.temp_status = QLabel()
+        h.addWidget(self.temp_status, 3, 1)
         self.clock_apply = QPushButton("Apply clock && power")
         self.clock_apply.clicked.connect(self.apply_clock)
-        h.addWidget(self.clock_apply, 0, 3, 2, 1)
+        h.addWidget(self.clock_apply, 0, 3, 4, 1)
         h.setColumnStretch(1, 1)
         layout.addWidget(clock)
 
@@ -652,6 +679,11 @@ class Window(QMainWindow):
         self.pl1_spin.setEnabled(not self.pl1_auto.isChecked())
         if self.pl1_auto.isChecked():
             self.pl1_spin.setValue(pl1_for_clock(mhz))
+        on = self.temp_control.isChecked()
+        self.clock_title.setText("CPU clock ceiling (all cores):" if on else "Max CPU clock (all cores):")
+        self.temp_target.setEnabled(on)
+        self.min_clock.setEnabled(on)
+        self.min_clock.setMaximum(mhz / 1000)  # the floor can't exceed the ceiling
 
     def show_error(self, text):
         self.message.setText(f"<span style='color:#c0392b'>{text}</span>")
@@ -660,7 +692,10 @@ class Window(QMainWindow):
         self.clock_slider.setValue(live["max_clock_mhz"] // 100)
         self.pl1_auto.setChecked(live["pl1_w"] == pl1_for_clock(live["max_clock_mhz"]))
         self.pl1_spin.setValue(live["pl1_w"])
+        self.temp_control.setChecked(live["temp_control"])
+        self.temp_target.setValue(live["temp_target_c"])
         self.update_clock_label()
+        self.min_clock.setValue(live["min_clock_mhz"] / 1000)
         (self.mode_adv if live["fan_mode"] == "advanced" else self.mode_auto).setChecked(True)
         self.cpu_row.set_values(live["cpu_curve"])
         self.gpu_row.set_values(live["gpu_curve"])
@@ -669,15 +704,16 @@ class Window(QMainWindow):
     def controls_unedited(self):
         """True if the controls still show the settings last loaded into them."""
         live = self.loaded_live
-        return (self.clock_slider.value() == live["max_clock_mhz"] // 100
-                and self.pl1_spin.value() == live["pl1_w"]
+        return (self.clock_settings() == {k: live[k] for k in self.clock_settings()}
                 and self.mode_adv.isChecked() == (live["fan_mode"] == "advanced")
                 and self.cpu_row.values() == live["cpu_curve"] and self.gpu_row.values() == live["gpu_curve"])
 
     def describe(self, s):
         fans = (f"fans: CPU {'/'.join(map(str, s['cpu_curve']))} %, GPU {'/'.join(map(str, s['gpu_curve']))} %"
                 if s["fan_mode"] == "advanced" else "fans: auto")
-        return f"{s['max_clock_mhz'] / 1000:.1f} GHz cap, PL1 {s['pl1_w']} W, {fans}"
+        clock = (f"{s['min_clock_mhz'] / 1000:.1f}–{s['max_clock_mhz'] / 1000:.1f} GHz holding "
+                 f"{s['temp_target_c']} °C" if s["temp_control"] else f"{s['max_clock_mhz'] / 1000:.1f} GHz cap")
+        return f"{clock}, PL1 {s['pl1_w']} W, {fans}"
 
     def send(self, req, done=None):
         try:
@@ -691,8 +727,9 @@ class Window(QMainWindow):
         return True
 
     def clock_settings(self):
-        mhz = self.clock_slider.value() * 100
-        return {"max_clock_mhz": mhz, "pl1_w": self.pl1_spin.value()}
+        return {"max_clock_mhz": self.clock_slider.value() * 100, "pl1_w": self.pl1_spin.value(),
+                "temp_control": self.temp_control.isChecked(), "temp_target_c": self.temp_target.value(),
+                "min_clock_mhz": round(self.min_clock.value() * 10) * 100}
 
     def fan_settings(self):
         return {"fan_mode": "advanced" if self.mode_adv.isChecked() else "auto",
@@ -701,8 +738,8 @@ class Window(QMainWindow):
     # Actions
     def apply_clock(self):
         s = self.clock_settings()
-        self.send({"cmd": "apply", "settings": s},
-                  f"Clock cap set to {s['max_clock_mhz'] / 1000:.1f} GHz, PL1 to {s['pl1_w']} W.")
+        self.send({"cmd": "apply", "settings": s}, f"Applied: {self.describe(dict(self.status['live'], **s))}."
+                  if self.status else "Applied.")
 
     def apply_fans(self):
         s = self.fan_settings()
@@ -813,6 +850,11 @@ class Window(QMainWindow):
         r["clock"].setText(f"{avg} / {hw['max_clock_mhz'] / 1000:.1f} GHz")
         r["power"].setText(f"{hw['pkg_w']:.0f} W" if hw.get("pkg_w") is not None else "–")
         r["gpu_power"].setText(f"{hw['gpu_w']:.0f} W" if hw.get("gpu_w") is not None else "–")
+        hottest = f"{hw['hottest_c']:.0f} °C" if hw.get("hottest_c") is not None else "–"
+        self.temp_status.setText(
+            f"<small>Hottest core {hottest}, clock cap {hw['max_clock_mhz'] / 1000:.1f} GHz: "
+            f"{hw['temp_control']}</small>" if hw.get("temp_control")
+            else f"<small>Hottest core {hottest}; temperature control off</small>")
         self.show_modes(st)
         self.lights_tab.show_status(st)
         self.keyboard_tab.show_status(st)

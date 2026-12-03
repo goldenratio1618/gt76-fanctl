@@ -89,7 +89,8 @@ def summarize(mhz, samples, gflops, stop_reason):
 
 def run_step(mhz, seconds, cool_to, ct, original):
     print(f"\n=== {mhz / 1000:.1f} GHz: cooling to {cool_to} C ...", flush=True)
-    request({"cmd": "apply", "settings": dict(original, max_clock_mhz=mhz, pl1_w=250, pl2_w=300)})
+    request({"cmd": "apply", "settings": dict(original, max_clock_mhz=mhz, pl1_w=250, pl2_w=300,
+                                              temp_control=False)})
     deadline = time.time() + 300
     while request({"cmd": "status"})["hw"]["cpu_temp"] > cool_to and time.time() < deadline:
         time.sleep(5)

@@ -10,6 +10,9 @@ affiliated with MSI.
   like MSI's Windows "Advanced" fan mode.
 - **Clock cap**: one slider (0.1 GHz steps) caps every core's maximum clock, so clock speed stays
   fixed regardless of how many cores are busy.
+- **Temperature control** (on or off per mode): instead of a fixed cap, the service moves the cap
+  in 0.1 GHz steps to keep the hottest core near a target temperature, between a floor you set
+  and the slider (which becomes the ceiling). See [Temperature control](#temperature-control).
 - **Power limit**: set the sustained package power limit (PL1) separately, or tick **Auto** to set
   it a little above the full-AVX draw measured at the chosen clock, so it binds only for
   unusually heavy loads. A lower PL1 caps temperature and noise under heavy vector loads while
@@ -36,7 +39,7 @@ affiliated with MSI.
 
 | Part | Runs as | Does |
 |---|---|---|
-| `fanctld.py` (systemd `gt76-fanctld`) | root | Owns all hardware writes; validates requests; applies your defaults at boot; re-applies settings every 2 s if anything drifts (EC reset, resume from sleep); thermal failsafe |
+| `fanctld.py` (systemd `gt76-fanctld`) | root | Owns all hardware writes; validates requests; applies your defaults at boot; re-applies settings every 2 s if anything drifts (EC reset, resume from sleep); temperature control of the clock cap; thermal failsafe |
 | `fanctl_gui.py` (PyQt6) | you | Talks to the service over `/run/gt76-fanctl.sock` (mode 0660, your group) |
 
 **Thermal failsafe:** if a custom curve lets the CPU reach 95 °C or the GPU 94 °C for about 6 s,
@@ -79,6 +82,41 @@ cube of clock (about 100 W at 3.7 GHz up to about 147 W at 4.2 GHz under full AV
 Keep PL2 well above real draw: a PL2 near actual draw is enforced every 2.4 ms and makes the clock
 oscillate. Ubuntu's `thermald` can silently reset PL1, so masking it is recommended
 (`sudo systemctl mask --now thermald`); the CPU still protects itself thermally.
+
+## Temperature control
+
+A fixed clock cap or power limit doesn't hold the hottest core at a temperature: with half the
+cores busy the cores in use run much hotter than the idle ones, and under full load this
+machine's cores spread over about 13 °C at the same clock. With **Temperature control** ticked,
+the service instead adjusts the clock cap (all cores share one clock) to keep the hottest
+on-die sensor near the target. Unticked, the slider is a fixed cap as before. It is saved per
+mode; modes saved before it existed load with it on (85 °C, floor 3.0 GHz), and the read-only
+factory mode has it off.
+
+Every 0.5 s it reads coretemp's "Package id 0" (the hottest of the on-die sensors; reading it
+costs no EC access), averages the last 2 s, and:
+
+| Hottest-core temperature (2 s average) | Clock cap |
+|---|---|
+| above target + 1 °C | down 0.1 GHz per 2 °C over the target (at most 0.5 GHz), then waits 2 s to see the effect |
+| one reading 8 °C or more above target | down 0.5 GHz at once (at most once a second) |
+| target − 4 °C to target + 1 °C | held |
+| below target − 4 °C for 15 s while the CPU draws at least 40 W | up 0.1 GHz, and again every 15 s |
+| below target − 4 °C with a light load | held |
+
+The 5 °C hold band is wider than one 0.1 GHz step under full load (about 4.5 °C in the
+post-repaste sweep), so the cap settles on one step instead of hunting. It steps down within
+seconds because the die heats within about a second, and up slowly because the heatsink and fans
+take minutes. Because it doesn't rise at idle, the next load starts at the clock the last one
+settled at. The cap stays between the floor and the slider; the PL1 limit (including **Auto**,
+which follows the slider), the 95 °C failsafe and the CPU's own throttle work as before.
+
+The fan curve follows the same temperature, so at a steady load the fan sits at the curve's level
+for the target band: a quieter curve trades clock for silence. Keep the target away from the band
+edges (50/61/68/75/80/90 °C) so the fan doesn't switch between two levels. After a load starts,
+expect the clock to dip and recover over a minute or two while the fans speed up. The app shows
+the hottest-core temperature, the cap it chose and what it is doing (holding, lowering, raising,
+at floor, at ceiling). `tools/clock_sweep.py` turns it off while it tests fixed clocks.
 
 ## Light bars
 

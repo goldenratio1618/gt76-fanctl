@@ -18,6 +18,11 @@ Every hardware write is validated here. A background loop re-applies the request
 settings if anything drifts (EC reset, resume from sleep, other tools), and reverts the
 fans to the factory curve if temperatures get dangerous while a custom curve is active.
 
+Temperature control (per mode, "temp_control"): instead of holding the clock cap at
+max_clock_mhz, a second loop moves it in 100 MHz steps between min_clock_mhz and
+max_clock_mhz to keep the hottest on-die sensor near temp_target_c. Switched off, the cap
+is simply max_clock_mhz.
+
 EC access goes through the msi-ec driver's debug interface
 (/sys/devices/platform/msi-ec/debug), which works under Secure Boot when msi-ec is a
 signed module loaded with debug=1.
@@ -42,6 +47,7 @@ import grp
 import importlib.util
 import json
 import logging
+import math
 import os
 import socketserver
 import subprocess
@@ -58,6 +64,7 @@ PKG_POWER_INTERVAL = 0.5   # s; shortest interval CPU package power is averaged 
 MSI_EC = SYSROOT + "/sys/devices/platform/msi-ec/debug"
 CPU_DIR = SYSROOT + "/sys/devices/system/cpu"
 RAPL = SYSROOT + "/sys/class/powercap/intel-rapl:0"
+HWMON = SYSROOT + "/sys/class/hwmon"
 NVML_LIB = os.environ.get("FANCTL_NVML_LIB", "libnvidia-ml.so.1")  # "" disables GPU power (tests)
 
 # --- EC layout (verified on 17H3EMS1.102) -------------------------------------------
@@ -82,18 +89,42 @@ EC_LIVE_REGS = [CPU_TEMP, GPU_TEMP, CPU_LEVEL, GPU_LEVEL, FAN_MODE,
 LIVE_MAX_AGE = 0.9                         # seconds a live reading is shared between callers
 
 # --- Settings ----------------------------------------------------------------------
-# Values read from this machine before any changes were made.
+# Temperature control. temp_target_c sits mid fan band (80-90 C) so the fan doesn't toggle
+# between two levels while the clock is held at the target.
+TEMP_CONTROL_ON = {"temp_control": True, "temp_target_c": 85, "min_clock_mhz": 3000}
+# Values read from this machine before any changes were made (fixed clock cap).
 FACTORY = {
     "max_clock_mhz": 5300,
     "pl1_w": 170, "pl1_window_s": 56, "pl2_w": 300,
     "fan_mode": "auto",
     "cpu_curve": [20, 40, 50, 60, 70, 80, 100],
     "gpu_curve": [20, 30, 45, 60, 70, 80, 100],
+    **TEMP_CONTROL_ON, "temp_control": False,
 }
-# Starting defaults: 3.9 GHz cap, PL1 a little above the ~119 W full AVX load draws
+# Starting defaults: 3.9 GHz ceiling, PL1 a little above the ~119 W full AVX load draws
 # there (a noise safety net that normally never binds), PL2 far above real draw
-# (a PL2 near actual draw makes the clock oscillate), factory fan curve.
-INITIAL_DEFAULTS = dict(FACTORY, max_clock_mhz=3900, pl1_w=135, pl1_window_s=10)
+# (a PL2 near actual draw makes the clock oscillate), factory fan curve, temperature control.
+INITIAL_DEFAULTS = dict(FACTORY, max_clock_mhz=3900, pl1_w=135, pl1_window_s=10, **TEMP_CONTROL_ON)
+TEMP_TARGET_MIN_C, TEMP_TARGET_MAX_C = 60, 94   # below the 95 C thermal failsafe
+
+# How temperature control moves the cap. The sensor is coretemp's "Package id 0", the hottest
+# of the on-die sensors, averaged over TEMP_WINDOW_S (single readings jump several degrees).
+# Under full load each 100 MHz costs about 4.5 C (post-repaste sweep), so the hold band
+# (target - HOLD_BELOW_C .. target + HOLD_ABOVE_C) always contains a step and the cap settles
+# instead of hunting. It steps down fast, since the die heats within about a second, and up
+# slowly, since the heatsink and fans take minutes. It raises the cap only while the CPU is
+# loaded (at idle the temperature says nothing about the clock), so after a pause the next
+# load starts at the clock the last one settled at.
+GOVERN_INTERVAL = 0.5          # s between decisions
+TEMP_WINDOW_S = 2.0            # s of readings averaged
+HOLD_ABOVE_C, HOLD_BELOW_C = 1, 4
+DOWN_WAIT_S = 2.0              # after a step down, wait this long (one window) before the next
+DOWN_C_PER_STEP = 2            # one 100 MHz step down per 2 C above target ...
+MAX_DOWN_MHZ = 500             # ... up to this much at once
+UP_WAIT_S = 15.0               # continuous time below the band (and loaded) per 100 MHz up
+LOADED_W = 40                  # package power above which the CPU counts as loaded
+SPIKE_C, SPIKE_WAIT_S = 8, 1.0  # one reading this far above target drops MAX_DOWN_MHZ at once
+HOTTEST_LABEL = "Package id 0"
 FACTORY_MODE, DEFAULT_MODE = "factory", "default"   # built-in mode names
 
 # GPU threshold sits above NVIDIA's 87 C boost target (which a capped GPU fan will hold the
@@ -141,6 +172,27 @@ def write_text(path, value):
 def cpu_dirs():
     return sorted((d for d in os.listdir(CPU_DIR) if d.startswith("cpu") and d[3:].isdigit()),
                   key=lambda d: int(d[3:]))
+
+
+def write_clock_cap(mhz):
+    for cpu in cpu_dirs():
+        path = f"{CPU_DIR}/{cpu}/cpufreq/scaling_max_freq"
+        if os.path.exists(path):
+            write_text(path, mhz * 1000)
+
+
+def hottest_sensor():
+    """coretemp's temp*_input for the hottest on-die sensor, or None."""
+    for d in sorted(glob.glob(f"{HWMON}/hwmon*")):
+        try:
+            if read_text(f"{d}/name") != "coretemp":
+                continue
+            for label in glob.glob(f"{d}/temp*_label"):
+                if read_text(label) == HOTTEST_LABEL:
+                    return label[:-len("_label")] + "_input"
+        except OSError:
+            continue
+    return None
 
 
 def ec_available():
@@ -445,6 +497,13 @@ class Controller:
                                                  off=KEYBOARD_OFF)}
         self.resume_passes = 0      # passes left that re-send the lighting after a resume
         self.sleep_clock = self._slept()
+        # Temperature control
+        self.cap_mhz = None         # clock cap it has chosen; None while switched off
+        self.temps = []             # (time, C) readings within TEMP_WINDOW_S
+        self.temp_path = None       # cached hottest_sensor()
+        self.last_down = -math.inf  # time of the last step down
+        self.below_since = None     # start of the current loaded stretch below the hold band
+        self.temp_state = None      # what it is doing, for the status
 
     # Settings files
     def _load_defaults(self):
@@ -472,7 +531,9 @@ class Controller:
                 name = self.validate_mode_name(name)
                 if name in (FACTORY_MODE, DEFAULT_MODE):
                     raise ValueError("reserved name")
-                modes[name] = self.validate(s)
+                # Modes saved before temperature control existed get it switched on (as does
+                # defaults.json, through INITIAL_DEFAULTS).
+                modes[name] = self.validate(dict(TEMP_CONTROL_ON, **s))
             except (ValueError, KeyError, TypeError) as e:
                 log.error("ignoring invalid mode %r: %s", name, e)
         return modes
@@ -518,6 +579,17 @@ class Controller:
         if mhz % 100 or not 1000 <= mhz <= self.cpuinfo_max_mhz():
             raise ValueError(f"max_clock_mhz must be a multiple of 100 in 1000..{self.cpuinfo_max_mhz()}")
         out["max_clock_mhz"] = mhz
+        if not isinstance(s["temp_control"], bool):
+            raise ValueError("temp_control must be true or false")
+        out["temp_control"] = s["temp_control"]
+        out["temp_target_c"] = int(s["temp_target_c"])
+        if not TEMP_TARGET_MIN_C <= out["temp_target_c"] <= TEMP_TARGET_MAX_C:
+            raise ValueError(f"temp_target_c must be {TEMP_TARGET_MIN_C}..{TEMP_TARGET_MAX_C}")
+        out["min_clock_mhz"] = int(s["min_clock_mhz"])
+        if out["min_clock_mhz"] % 100 or not 1000 <= out["min_clock_mhz"] <= self.cpuinfo_max_mhz():
+            raise ValueError(f"min_clock_mhz must be a multiple of 100 in 1000..{self.cpuinfo_max_mhz()}")
+        if out["temp_control"] and out["min_clock_mhz"] > mhz:
+            raise ValueError("with temperature control on, min_clock_mhz must not exceed max_clock_mhz")
         out["pl1_w"], out["pl2_w"] = int(s["pl1_w"]), int(s["pl2_w"])
         if not 30 <= out["pl1_w"] <= 250 or not out["pl1_w"] <= out["pl2_w"] <= 300:
             raise ValueError("need 30 <= pl1_w <= 250 and pl1_w <= pl2_w <= 300")
@@ -539,10 +611,7 @@ class Controller:
         """Write settings to hardware; returns a list of error strings."""
         errors = []
         try:
-            for cpu in cpu_dirs():
-                path = f"{CPU_DIR}/{cpu}/cpufreq/scaling_max_freq"
-                if os.path.exists(path):
-                    write_text(path, s["max_clock_mhz"] * 1000)
+            write_clock_cap(s["max_clock_mhz"])
         except OSError as e:
             errors.append(f"clock cap: {e}")
         try:
@@ -593,17 +662,28 @@ class Controller:
         return out
 
     def effective(self):
-        """Settings that should be on the hardware now (live, unless the failsafe took over the fans)."""
+        """Settings that should be on the hardware now: live, with the clock cap temperature control
+        chose, and the factory fan curve if the failsafe took over the fans."""
+        s = self.live
+        if s["temp_control"]:
+            s = dict(s, max_clock_mhz=self.cap_mhz)
         if self.failsafe:
-            return dict(self.live, fan_mode="auto", cpu_curve=FACTORY["cpu_curve"], gpu_curve=FACTORY["gpu_curve"])
-        return self.live
+            s = dict(s, fan_mode="auto", cpu_curve=FACTORY["cpu_curve"], gpu_curve=FACTORY["gpu_curve"])
+        return s
 
     def set_live(self, s):
         with self.lock:
             self.live = self.validate(s)
             self.failsafe = None
             self.hot_samples = 0
-            self.errors = self.apply_hw(self.live)
+            if self.live["temp_control"]:
+                # Switched on: start at the ceiling. Already on: keep the chosen cap within the new limits.
+                cap = self.live["max_clock_mhz"] if self.cap_mhz is None else self.cap_mhz
+                self.cap_mhz = min(self.live["max_clock_mhz"], max(self.live["min_clock_mhz"], cap))
+                self.below_since = None
+            else:
+                self.cap_mhz = self.temp_state = None
+            self.errors = self.apply_hw(self.effective())
             for e in self.errors:
                 log.error(e)
             log.info("applied %s", json.dumps(self.live))
@@ -636,6 +716,93 @@ class Controller:
                     log.exception("%s failed", step.__name__)
             time.sleep(ENFORCE_INTERVAL)
 
+    def read_hottest_c(self):
+        """Hottest on-die temperature in C, or None without a coretemp sensor."""
+        for _ in range(2):  # a cached path can go stale if coretemp is reloaded
+            self.temp_path = self.temp_path or hottest_sensor()
+            if self.temp_path is None:
+                return None
+            milli = read_int(self.temp_path)
+            if milli is not None:
+                return milli / 1000
+            self.temp_path = None
+        return None
+
+    def govern_once(self):
+        """One temperature-control decision: move the clock cap toward holding temp_target_c."""
+        with self.lock:
+            s = self.live
+            if not s["temp_control"]:
+                return
+            now = time.monotonic()
+            raw = self.read_hottest_c()
+            if raw is None:
+                self.temps, self.temp_state = [], "no temperature sensor"
+                return
+            self.temps = [(t, c) for t, c in self.temps if now - t < TEMP_WINDOW_S] + [(now, raw)]
+            temp = sum(c for _, c in self.temps) / len(self.temps)
+            watts = self.package_power()
+            loaded = watts is not None and watts >= LOADED_W
+            target, cap = s["temp_target_c"], self.cap_mhz
+            new = cap
+            if raw >= target + SPIKE_C and now - self.last_down >= SPIKE_WAIT_S:
+                new = cap - MAX_DOWN_MHZ
+            elif temp > target + HOLD_ABOVE_C and now - self.last_down >= DOWN_WAIT_S:
+                new = cap - min(MAX_DOWN_MHZ, 100 * max(1, math.ceil((temp - target) / DOWN_C_PER_STEP)))
+            elif temp < target - HOLD_BELOW_C and loaded:
+                if self.below_since is None:
+                    self.below_since = now
+                elif now - self.below_since >= UP_WAIT_S:
+                    new, self.below_since = cap + 100, now
+            else:
+                self.below_since = None
+            new = min(s["max_clock_mhz"], max(s["min_clock_mhz"], new))
+            if new < cap:
+                self.last_down, self.below_since = now, None
+            if new != cap:
+                try:
+                    write_clock_cap(new)
+                except OSError as e:
+                    self.temp_state = f"can't set the clock: {e}"
+                    return
+                self.cap_mhz = new
+                log.info("temperature control: %.1f C (target %d C), cap %d -> %d MHz", temp, target, cap, new)
+            if new < cap:
+                self.temp_state = "lowering"
+            elif new > cap:
+                self.temp_state = "raising"
+            elif new == s["min_clock_mhz"] and temp > target + HOLD_ABOVE_C:
+                self.temp_state = "at floor"
+            elif new == s["max_clock_mhz"] and temp <= target + HOLD_ABOVE_C:
+                self.temp_state = "at ceiling"
+            elif not loaded:
+                self.temp_state = "light load, holding"
+            else:
+                self.temp_state = "holding"
+
+    def govern_loop(self):
+        while True:
+            try:
+                self.govern_once()
+            except Exception:  # keep the service alive; the next pass retries
+                log.exception("govern_once failed")
+            time.sleep(GOVERN_INTERVAL)
+
+    def package_power(self):
+        """CPU package power in W over intervals of at least PKG_POWER_INTERVAL, or None. Calls that
+        come sooner (temperature control, several clients) reuse the last value instead of measuring
+        a uselessly short interval."""
+        energy, now = read_int(f"{RAPL}/energy_uj"), time.monotonic()
+        if energy is None:
+            self.last_energy = self.pkg_w = None
+        elif self.last_energy is None or now - self.last_energy[1] > 10:  # first or stale reference
+            self.last_energy, self.pkg_w = (energy, now), None
+        elif now - self.last_energy[1] >= PKG_POWER_INTERVAL:
+            wrap = read_int(f"{RAPL}/max_energy_range_uj") or 2 ** 32
+            self.pkg_w = round(((energy - self.last_energy[0]) % wrap) / 1e6 / (now - self.last_energy[1]), 1)
+            self.last_energy = (energy, now)
+        return self.pkg_w
+
     def read_live_ec(self):
         """Temperatures, fan levels, tachs and mode; reused if read within LIVE_MAX_AGE."""
         now = time.monotonic()
@@ -653,19 +820,11 @@ class Controller:
         hw["cpuinfo_max_mhz"] = self.cpuinfo_max_mhz()
         hw["pl1_w"] = (read_int(f"{RAPL}/constraint_0_power_limit_uw") or 0) // 1_000_000
         hw["pl2_w"] = (read_int(f"{RAPL}/constraint_1_power_limit_uw") or 0) // 1_000_000
-        # Package power over intervals of at least PKG_POWER_INTERVAL. Requests that come sooner
-        # (several clients) reuse the last value instead of measuring a uselessly short interval.
-        energy, now = read_int(f"{RAPL}/energy_uj"), time.monotonic()
-        if energy is None:
-            self.last_energy = self.pkg_w = None
-        elif self.last_energy is None or now - self.last_energy[1] > 10:  # first or stale reference
-            self.last_energy, self.pkg_w = (energy, now), None
-        elif now - self.last_energy[1] >= PKG_POWER_INTERVAL:
-            wrap = read_int(f"{RAPL}/max_energy_range_uj") or 2 ** 32
-            self.pkg_w = round(((energy - self.last_energy[0]) % wrap) / 1e6 / (now - self.last_energy[1]), 1)
-            self.last_energy = (energy, now)
-        hw["pkg_w"] = self.pkg_w
+        hw["pkg_w"] = self.package_power()
         hw["gpu_w"] = self.gpu_power.watts()
+        hottest = self.read_hottest_c()
+        hw["hottest_c"] = round(hottest, 1) if hottest is not None else None
+        hw["temp_control"] = self.temp_state  # None while switched off
         if os.path.isdir(MSI_EC):
             try:
                 if self.thresholds is None:  # normally filled by the guard read at the first apply
@@ -767,6 +926,7 @@ def main():
     controller = Controller()
     controller.set_live(controller.defaults)
     threading.Thread(target=controller.enforce_loop, daemon=True).start()
+    threading.Thread(target=controller.govern_loop, daemon=True).start()
     serve(controller)
 
 
