@@ -9,8 +9,11 @@ affiliated with MSI.
 - **Fan curves**: set the CPU and GPU fan speed for each of the EC's seven temperature bands,
   like MSI's Windows "Advanced" fan mode.
 - **Clock cap**: one slider (0.1 GHz steps) caps every core's maximum clock, so clock speed stays
-  fixed regardless of how many cores are busy. A matching sustained power limit (PL1) is set
-  automatically as a noise safety net.
+  fixed regardless of how many cores are busy.
+- **Power limit**: set the sustained package power limit (PL1) separately, or tick **Auto** to set
+  it a little above the full-AVX draw measured at the chosen clock, so it binds only for
+  unusually heavy loads. A lower PL1 caps temperature and noise under heavy vector loads while
+  lighter work still runs at the full clock.
 - **Live readings**: CPU and GPU temperature, fan RPM and fan level, average clock, and CPU package power.
 - **Modes**: load, save and delete named settings (e.g. a quieter "travel" mode) from the **Modes**
   row, which also shows which mode is active. Two are built in: **factory** (read-only) and

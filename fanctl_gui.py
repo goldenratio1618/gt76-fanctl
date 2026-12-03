@@ -14,13 +14,14 @@ import sys
 from PyQt6.QtCore import QRectF, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QPainter
 from PyQt6.QtWidgets import (
-    QApplication, QButtonGroup, QColorDialog, QComboBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
+    QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
     QInputDialog, QLabel, QMainWindow, QMessageBox, QPushButton, QRadioButton, QScrollArea, QSlider,
     QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 SOCKET_PATH = os.environ.get("FANCTL_SOCKET", "/run/gt76-fanctl.sock")
 CLOCK_MIN_MHZ = 1000
+PL1_MIN_W, PL1_MAX_W = 30, 250   # the service's accepted PL1 range
 BANDS = 7
 FACTORY_MODE, DEFAULT_MODE = "factory", "default"   # built-in modes (see fanctld.py)
 MODE_LABELS = {FACTORY_MODE: "factory (read-only)", DEFAULT_MODE: "default (applied at boot)"}
@@ -122,7 +123,7 @@ def pl1_for_clock(mhz):
     clock (about 110 W at 3.8 GHz, scaling with the cube of clock) plus 15 W, so it only
     binds for unusually heavy loads. Rounded to 5 W."""
     watts = 110 * (mhz / 3800) ** 3 + 15
-    return int(min(250, max(60, 5 * round(watts / 5))))
+    return int(min(PL1_MAX_W, max(60, 5 * round(watts / 5))))
 
 
 def band_labels(thresholds):
@@ -546,22 +547,40 @@ class Window(QMainWindow):
         m.addWidget(self.mode_label, 1, 0, 1, 4)
         layout.addWidget(self.modes_box)
 
-        # Clock cap
+        # Clock cap and sustained power limit
         clock = QFrame()
         clock.setFrameShape(QFrame.Shape.StyledPanel)
-        h = QHBoxLayout(clock)
-        h.addWidget(QLabel("Max CPU clock (all cores):"))
+        h = QGridLayout(clock)
+        h.addWidget(QLabel("Max CPU clock (all cores):"), 0, 0)
         self.clock_slider = QSlider(Qt.Orientation.Horizontal)
         self.clock_slider.setRange(CLOCK_MIN_MHZ // 100, 53)
         self.clock_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
         self.clock_slider.setTickInterval(5)
         self.clock_label = QLabel()
         self.clock_slider.valueChanged.connect(self.update_clock_label)
-        self.clock_apply = QPushButton("Apply clock")
+        h.addWidget(self.clock_slider, 0, 1)
+        h.addWidget(self.clock_label, 0, 2)
+        h.addWidget(QLabel("Max sustained power (PL1):"), 1, 0)
+        power = QHBoxLayout()
+        self.pl1_spin = QSpinBox()
+        self.pl1_spin.setRange(PL1_MIN_W, PL1_MAX_W)
+        self.pl1_spin.setSingleStep(5)
+        self.pl1_spin.setSuffix(" W")
+        self.pl1_spin.setToolTip("CPU package power allowed over the averaging window (PL1). Short bursts "
+                                 "may exceed it; a lower limit caps temperature and noise under heavy "
+                                 "loads by lowering the clock below the cap.")
+        self.pl1_auto = QCheckBox("Auto (from clock)")
+        self.pl1_auto.setToolTip("Set PL1 a little above the full-AVX draw measured at the chosen clock, "
+                                 "so it only binds for unusually heavy loads.")
+        self.pl1_auto.toggled.connect(self.update_clock_label)
+        power.addWidget(self.pl1_spin)
+        power.addWidget(self.pl1_auto)
+        power.addStretch()
+        h.addLayout(power, 1, 1)
+        self.clock_apply = QPushButton("Apply clock && power")
         self.clock_apply.clicked.connect(self.apply_clock)
-        h.addWidget(self.clock_slider, 1)
-        h.addWidget(self.clock_label)
-        h.addWidget(self.clock_apply)
+        h.addWidget(self.clock_apply, 0, 3, 2, 1)
+        h.setColumnStretch(1, 1)
         layout.addWidget(clock)
 
         # Fan curves
@@ -611,13 +630,18 @@ class Window(QMainWindow):
     # Helpers
     def update_clock_label(self):
         mhz = self.clock_slider.value() * 100
-        self.clock_label.setText(f"{mhz / 1000:.1f} GHz (PL1 {pl1_for_clock(mhz)} W)")
+        self.clock_label.setText(f"{mhz / 1000:.1f} GHz")
+        self.pl1_spin.setEnabled(not self.pl1_auto.isChecked())
+        if self.pl1_auto.isChecked():
+            self.pl1_spin.setValue(pl1_for_clock(mhz))
 
     def show_error(self, text):
         self.message.setText(f"<span style='color:#c0392b'>{text}</span>")
 
     def load_controls(self, live):
         self.clock_slider.setValue(live["max_clock_mhz"] // 100)
+        self.pl1_auto.setChecked(live["pl1_w"] == pl1_for_clock(live["max_clock_mhz"]))
+        self.pl1_spin.setValue(live["pl1_w"])
         self.update_clock_label()
         (self.mode_adv if live["fan_mode"] == "advanced" else self.mode_auto).setChecked(True)
         self.cpu_row.set_values(live["cpu_curve"])
@@ -628,6 +652,7 @@ class Window(QMainWindow):
         """True if the controls still show the settings last loaded into them."""
         live = self.loaded_live
         return (self.clock_slider.value() == live["max_clock_mhz"] // 100
+                and self.pl1_spin.value() == live["pl1_w"]
                 and self.mode_adv.isChecked() == (live["fan_mode"] == "advanced")
                 and self.cpu_row.values() == live["cpu_curve"] and self.gpu_row.values() == live["gpu_curve"])
 
@@ -649,7 +674,7 @@ class Window(QMainWindow):
 
     def clock_settings(self):
         mhz = self.clock_slider.value() * 100
-        return {"max_clock_mhz": mhz, "pl1_w": pl1_for_clock(mhz)}
+        return {"max_clock_mhz": mhz, "pl1_w": self.pl1_spin.value()}
 
     def fan_settings(self):
         return {"fan_mode": "advanced" if self.mode_adv.isChecked() else "auto",
@@ -658,7 +683,8 @@ class Window(QMainWindow):
     # Actions
     def apply_clock(self):
         s = self.clock_settings()
-        self.send({"cmd": "apply", "settings": s}, f"Clock cap set to {s['max_clock_mhz'] / 1000:.1f} GHz.")
+        self.send({"cmd": "apply", "settings": s},
+                  f"Clock cap set to {s['max_clock_mhz'] / 1000:.1f} GHz, PL1 to {s['pl1_w']} W.")
 
     def apply_fans(self):
         s = self.fan_settings()
