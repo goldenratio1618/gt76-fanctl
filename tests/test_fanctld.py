@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NCPU = 4
@@ -47,6 +48,7 @@ class FanctldTest(unittest.TestCase):
         os.environ["FANCTL_SYSROOT"] = self.root
         os.environ["FANCTL_STATE_DIR"] = f"{self.root}/etc"
         os.environ["FANCTL_SOCKET"] = f"{self.root}/fanctl.sock"
+        os.environ["FANCTL_NVML_LIB"] = ""   # no GPU library calls in tests
         for c in range(NCPU):
             d = f"{self.root}/sys/devices/system/cpu/cpu{c}/cpufreq"
             os.makedirs(d)
@@ -222,6 +224,31 @@ class FanctldTest(unittest.TestCase):
         self.assertEqual(hw["cpu_rpm"], 478000 // 390)
         self.assertEqual(hw["fan_mode"], "auto")
         self.assertEqual(hw["cpu_thresholds"], [50, 61, 68, 75, 80, 90])
+        self.assertIsNone(hw["gpu_w"])
+
+    def test_cpu_power_steady_with_several_clients(self):
+        rapl = f"{self.root}/sys/class/powercap/intel-rapl:0"
+        clock = [100.0]
+        patch = mock.patch.object(self.m.time, "monotonic", lambda: clock[0])
+        patch.start()
+        self.addCleanup(patch.stop)
+        energy = [1_000_000]
+
+        def status_at(t):
+            energy[0] += round((t - clock[0]) * 80e6)  # 80 W
+            clock[0] = t
+            put(f"{rapl}/energy_uj", energy[0])
+            return self.c.handle({"cmd": "status"})["hw"]["pkg_w"]
+        self.assertIsNone(status_at(100.0))           # no interval yet
+        readings = [status_at(100.0 + i * 0.5 + d) for i in range(1, 7) for d in (0, 0.05)]
+        self.assertEqual(readings, [80.0] * 12)       # the second client never gets None
+
+    def test_gpu_power_missing_library_retried_later(self):
+        g = self.m.GpuPower("libnot-there.so")
+        self.assertIsNone(g.watts())
+        failed_at = g.failed_at
+        self.assertIsNone(g.watts())
+        self.assertEqual(g.failed_at, failed_at)  # not retried within RETRY_S
 
     def fake_lights(self):
         """Replace the USB light-bar controller with a recorder; returns the list of shows."""

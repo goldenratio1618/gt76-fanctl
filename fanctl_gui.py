@@ -517,7 +517,8 @@ class Window(QMainWindow):
         big.setPointSize(big.pointSize() + 2)
         for col, (key, title) in enumerate([("cpu_temp", "CPU temp"), ("gpu_temp", "GPU temp"),
                                              ("cpu_fan", "CPU fan"), ("gpu_fan", "GPU fan"),
-                                             ("clock", "CPU clock"), ("power", "CPU package")]):
+                                             ("clock", "CPU clock"), ("power", "CPU power"),
+                                             ("gpu_power", "GPU power")]):
             t = QLabel(f"<small>{title}</small>")
             v = QLabel("–")
             v.setFont(big)
@@ -794,6 +795,7 @@ class Window(QMainWindow):
         avg = f"{hw['avg_mhz'] / 1000:.2f}" if hw.get("avg_mhz") else "–"
         r["clock"].setText(f"{avg} / {hw['max_clock_mhz'] / 1000:.1f} GHz")
         r["power"].setText(f"{hw['pkg_w']:.0f} W" if hw.get("pkg_w") is not None else "–")
+        r["gpu_power"].setText(f"{hw['gpu_w']:.0f} W" if hw.get("gpu_w") is not None else "–")
         self.show_modes(st)
         self.lights_tab.show_status(st)
         self.keyboard_tab.show_status(st)

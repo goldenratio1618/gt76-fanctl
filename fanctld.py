@@ -34,6 +34,7 @@ which counts sleep, and CLOCK_MONOTONIC, which doesn't). While the lid is closed
 backlight is turned off, and the saved setting is restored when it opens.
 """
 import copy
+import ctypes
 import fcntl
 import glob
 import grp
@@ -51,10 +52,12 @@ SOCKET_PATH = os.environ.get("FANCTL_SOCKET", "/run/gt76-fanctl.sock")
 STATE_DIR = os.environ.get("FANCTL_STATE_DIR", "/etc/gt76-fanctl")
 SOCKET_GROUP = os.environ.get("FANCTL_GROUP", "")
 ENFORCE_INTERVAL = 2.0
+PKG_POWER_INTERVAL = 0.5   # s; shortest interval CPU package power is averaged over
 
 MSI_EC = SYSROOT + "/sys/devices/platform/msi-ec/debug"
 CPU_DIR = SYSROOT + "/sys/devices/system/cpu"
 RAPL = SYSROOT + "/sys/class/powercap/intel-rapl:0"
+NVML_LIB = os.environ.get("FANCTL_NVML_LIB", "libnvidia-ml.so.1")  # "" disables GPU power (tests)
 
 # --- EC layout (verified on 17H3EMS1.102) -------------------------------------------
 EC_FW_ADDR, EC_FW = 0xA0, b"17H3EMS1.102"
@@ -371,6 +374,52 @@ def set_game_port(want_open):
     log.info("game port %d %s to %s", GAME_PORT, "opened" if want_open else "closed", GAME_SUBNET)
 
 
+# --- GPU power ---------------------------------------------------------------------
+class GpuPower:
+    """GPU board power through NVIDIA's management library (NVML), which nvidia-smi also uses.
+    NVML stays initialized after the first reading, so each reading costs about 2.5 ms. It is
+    read only for status requests, i.e. while the app is open. This machine has no integrated
+    GPU, so the NVIDIA GPU is always awake and reading it never wakes it."""
+    RETRY_S = 60
+
+    def __init__(self, lib_name=NVML_LIB):
+        self.lib_name = lib_name
+        self.lib = self.handle = None
+        self.failed_at = None
+
+    def _init(self):
+        lib = ctypes.CDLL(self.lib_name)
+        if lib.nvmlInit_v2() != 0:
+            raise OSError("nvmlInit failed")
+        handle = ctypes.c_void_p()
+        if lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle)) != 0:
+            lib.nvmlShutdown()
+            raise OSError("no NVIDIA GPU")
+        self.lib, self.handle = lib, handle
+
+    def watts(self):
+        """Current GPU power in W, or None when unavailable (retried every RETRY_S)."""
+        if not self.lib_name:
+            return None
+        if self.lib is None:
+            if self.failed_at is not None and time.monotonic() - self.failed_at < self.RETRY_S:
+                return None
+            try:
+                self._init()
+            except OSError as e:
+                if self.failed_at is None:
+                    log.warning("GPU power unavailable: %s", e)
+                self.failed_at = time.monotonic()
+                return None
+        mw = ctypes.c_uint()
+        if self.lib.nvmlDeviceGetPowerUsage(self.handle, ctypes.byref(mw)) != 0:
+            self.lib.nvmlShutdown()
+            self.lib = self.handle = None
+            self.failed_at = time.monotonic()
+            return None
+        return round(mw.value / 1000, 1)
+
+
 # --- Controller ----------------------------------------------------------------------
 class Controller:
     def __init__(self):
@@ -381,7 +430,9 @@ class Controller:
         self.failsafe = None      # message when the thermal failsafe has overridden the fans
         self.errors = []          # problems from the last apply
         self.hot_samples = 0
-        self.last_energy = None   # (energy_uj, time) for package power
+        self.last_energy = None   # (energy_uj, time) at the start of the current power interval
+        self.pkg_w = None         # package power over the last completed interval
+        self.gpu_power = GpuPower()
         self.live_ec = None       # (time, map with EC_LIVE_REGS) shared by status and failsafe
         self.thresholds = None    # (cpu, gpu) band thresholds, verified by the last guard read
         self.lighting = {"lights": UsbLighting("lights", "light-bar", lightbar, validate_lights, show_lights),
@@ -597,13 +648,19 @@ class Controller:
         hw["cpuinfo_max_mhz"] = self.cpuinfo_max_mhz()
         hw["pl1_w"] = (read_int(f"{RAPL}/constraint_0_power_limit_uw") or 0) // 1_000_000
         hw["pl2_w"] = (read_int(f"{RAPL}/constraint_1_power_limit_uw") or 0) // 1_000_000
+        # Package power over intervals of at least PKG_POWER_INTERVAL. Requests that come sooner
+        # (several clients) reuse the last value instead of measuring a uselessly short interval.
         energy, now = read_int(f"{RAPL}/energy_uj"), time.monotonic()
-        hw["pkg_w"] = None
-        if energy is not None:
-            if self.last_energy and now - self.last_energy[1] > 0.2:
-                wrap = read_int(f"{RAPL}/max_energy_range_uj") or 2 ** 32
-                hw["pkg_w"] = round(((energy - self.last_energy[0]) % wrap) / 1e6 / (now - self.last_energy[1]), 1)
+        if energy is None:
+            self.last_energy = self.pkg_w = None
+        elif self.last_energy is None or now - self.last_energy[1] > 10:  # first or stale reference
+            self.last_energy, self.pkg_w = (energy, now), None
+        elif now - self.last_energy[1] >= PKG_POWER_INTERVAL:
+            wrap = read_int(f"{RAPL}/max_energy_range_uj") or 2 ** 32
+            self.pkg_w = round(((energy - self.last_energy[0]) % wrap) / 1e6 / (now - self.last_energy[1]), 1)
             self.last_energy = (energy, now)
+        hw["pkg_w"] = self.pkg_w
+        hw["gpu_w"] = self.gpu_power.watts()
         if os.path.isdir(MSI_EC):
             try:
                 if self.thresholds is None:  # normally filled by the guard read at the first apply

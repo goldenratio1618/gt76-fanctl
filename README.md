@@ -14,7 +14,7 @@ affiliated with MSI.
   it a little above the full-AVX draw measured at the chosen clock, so it binds only for
   unusually heavy loads. A lower PL1 caps temperature and noise under heavy vector loads while
   lighter work still runs at the full clock.
-- **Live readings**: CPU and GPU temperature, fan RPM and fan level, average clock, and CPU package power.
+- **Live readings**: CPU and GPU temperature, fan RPM and fan level, average clock, CPU package power and GPU power (read through NVIDIA's NVML library, about 2.5 ms per reading while the app is open).
 - **Modes**: load, save and delete named settings (e.g. a quieter "travel" mode) from the **Modes**
   row, which also shows which mode is active. Two are built in: **factory** (read-only) and
   **default**, which is applied at every boot (save over it to change the boot settings). Saved
