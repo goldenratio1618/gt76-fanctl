@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""gt76-fanctld: root service owning the fan curves, CPU clock cap and power limits of an
-MSI GT76 Titan DT 10SGS (EC firmware 17H3EMS1.102).
+"""gt76-fanctld: root service owning the fan curves, CPU clock cap, CPU power limits and GPU
+clock ceiling of an MSI GT76 Titan DT 10SGS (EC firmware 17H3EMS1.102).
 
 Clients (the GUI) talk to it over a Unix socket, one JSON object per line:
   {"cmd": "status"}
@@ -8,6 +8,7 @@ Clients (the GUI) talk to it over a Unix socket, one JSON object per line:
   {"cmd": "load_mode", "name": "travel"}
   {"cmd": "save_mode", "name": "travel"}     (saves the live settings under a name)
   {"cmd": "delete_mode", "name": "travel"}
+Every reply carries the status, including "charger": when the charger last went offline.
 Two modes are built in: "factory" (read-only) and "default" (applied at every boot; saving
 over it changes the boot settings; it can't be deleted).
   {"cmd": "lights", "lights": {"name", "stops", "sides", "brightness", "rear"}}   (saved; null = leave alone;
@@ -49,6 +50,7 @@ import json
 import logging
 import math
 import os
+import socket
 import socketserver
 import subprocess
 import threading
@@ -65,7 +67,7 @@ MSI_EC = SYSROOT + "/sys/devices/platform/msi-ec/debug"
 CPU_DIR = SYSROOT + "/sys/devices/system/cpu"
 RAPL = SYSROOT + "/sys/class/powercap/intel-rapl:0"
 HWMON = SYSROOT + "/sys/class/hwmon"
-NVML_LIB = os.environ.get("FANCTL_NVML_LIB", "libnvidia-ml.so.1")  # "" disables GPU power (tests)
+NVML_LIB = os.environ.get("FANCTL_NVML_LIB", "libnvidia-ml.so.1")  # "" disables GPU access (tests)
 
 # --- EC layout (verified on 17H3EMS1.102) -------------------------------------------
 EC_FW_ADDR, EC_FW = 0xA0, b"17H3EMS1.102"
@@ -92,9 +94,17 @@ LIVE_MAX_AGE = 0.9                         # seconds a live reading is shared be
 # Temperature control. temp_target_c sits mid fan band (80-90 C) so the fan doesn't toggle
 # between two levels while the clock is held at the target.
 TEMP_CONTROL_ON = {"temp_control": True, "temp_target_c": 85, "min_clock_mhz": 3000}
+# GPU clock ceiling (gpu_max_clock_mhz). GPU_CLOCK_MAX_MHZ is this RTX 2080 Super's highest
+# graphics clock (nvidia-smi's clocks.max.graphics) and means "no ceiling". Under load the clock
+# doesn't go below about 1090 MHz whatever the ceiling, so GPU_CLOCK_MIN_MHZ is the lowest
+# ceiling that still has an effect. GPU_LOCK_LOW_MHZ is the low end of the clock range the
+# ceiling is set as, low enough to leave the idle clock alone.
+GPU_CLOCK_MIN_MHZ, GPU_CLOCK_MAX_MHZ, GPU_CLOCK_STEP_MHZ = 1100, 2100, 50
+GPU_LOCK_LOW_MHZ = 300
 # Values read from this machine before any changes were made (fixed clock cap).
 FACTORY = {
     "max_clock_mhz": 5300,
+    "gpu_max_clock_mhz": GPU_CLOCK_MAX_MHZ,
     "pl1_w": 170, "pl1_window_s": 56, "pl2_w": 300,
     "fan_mode": "auto",
     "cpu_curve": [20, 40, 50, 60, 70, 80, 100],
@@ -105,6 +115,10 @@ FACTORY = {
 # there (a noise safety net that normally never binds), PL2 far above real draw
 # (a PL2 near actual draw makes the clock oscillate), factory fan curve, temperature control.
 INITIAL_DEFAULTS = dict(FACTORY, max_clock_mhz=3900, pl1_w=135, pl1_window_s=10, **TEMP_CONTROL_ON)
+# Settings added after modes could first be saved, with the values a mode saved before then
+# loads with: temperature control on, no GPU clock ceiling. (defaults.json gets the same
+# values through INITIAL_DEFAULTS.)
+ADDED_SETTINGS = {**TEMP_CONTROL_ON, "gpu_max_clock_mhz": GPU_CLOCK_MAX_MHZ}
 TEMP_TARGET_MIN_C, TEMP_TARGET_MAX_C = 60, 94   # below the 95 C thermal failsafe
 
 # How temperature control moves the cap. The sensor is coretemp's "Package id 0", the hottest
@@ -431,18 +445,26 @@ def set_game_port(want_open):
     log.info("game port %d %s to %s", GAME_PORT, "opened" if want_open else "closed", GAME_SUBNET)
 
 
-# --- GPU power ---------------------------------------------------------------------
-class GpuPower:
-    """GPU board power through NVIDIA's management library (NVML), which nvidia-smi also uses.
-    NVML stays initialized after the first reading, so each reading costs about 2.5 ms. It is
-    read only for status requests, i.e. while the app is open. This machine has no integrated
-    GPU, so the NVIDIA GPU is always awake and reading it never wakes it."""
+# --- GPU ----------------------------------------------------------------------------
+class Gpu:
+    """The NVIDIA GPU through its management library (NVML), which nvidia-smi also uses: board
+    power and graphics clock for the status, and the clock ceiling. NVML stays initialized after
+    the first call, so each reading costs about 2.5 ms. Power and clock are read only for status
+    requests, i.e. while the app is open. This machine has no integrated GPU, so the NVIDIA GPU
+    is always awake and reading it never wakes it.
+
+    The ceiling is NVML's locked clock range (what nvidia-smi -lgc sets). This GPU refuses a
+    power limit (nvidia-smi -pl), so the ceiling is the way to cap its power. NVML can't report
+    the range in force, so `ceiling` is the one last set here (None: not set since NVML was
+    initialized), and a range set behind the service's back goes unnoticed."""
     RETRY_S = 60
+    CLOCK_GRAPHICS = 0   # NVML_CLOCK_GRAPHICS
 
     def __init__(self, lib_name=NVML_LIB):
         self.lib_name = lib_name
         self.lib = self.handle = None
         self.failed_at = None
+        self.ceiling = None
 
     def _init(self):
         lib = ctypes.CDLL(self.lib_name)
@@ -454,33 +476,75 @@ class GpuPower:
             raise OSError("no NVIDIA GPU")
         self.lib, self.handle = lib, handle
 
-    def watts(self):
-        """Current GPU power in W, or None when unavailable (retried every RETRY_S)."""
+    def ready(self):
+        """True once NVML is initialized; a failed attempt is retried every RETRY_S."""
         if not self.lib_name:
-            return None
+            return False
         if self.lib is None:
             if self.failed_at is not None and time.monotonic() - self.failed_at < self.RETRY_S:
-                return None
+                return False
             try:
                 self._init()
             except OSError as e:
                 if self.failed_at is None:
-                    log.warning("GPU power unavailable: %s", e)
+                    log.warning("GPU unavailable: %s", e)
                 self.failed_at = time.monotonic()
-                return None
-        mw = ctypes.c_uint()
-        if self.lib.nvmlDeviceGetPowerUsage(self.handle, ctypes.byref(mw)) != 0:
+                return False
+        return True
+
+    def _reading(self, func, *args):
+        """An unsigned NVML reading, or None when unavailable (NVML is then re-initialized later)."""
+        if not self.ready():
+            return None
+        value = ctypes.c_uint()
+        if getattr(self.lib, func)(self.handle, *args, ctypes.byref(value)) != 0:
             self.lib.nvmlShutdown()
-            self.lib = self.handle = None
+            self.lib = self.handle = self.ceiling = None
             self.failed_at = time.monotonic()
             return None
-        return round(mw.value / 1000, 1)
+        return value.value
+
+    def watts(self):
+        """Current GPU power in W, or None when unavailable."""
+        mw = self._reading("nvmlDeviceGetPowerUsage")
+        return None if mw is None else round(mw / 1000, 1)
+
+    def clock_mhz(self):
+        """Current graphics clock in MHz, or None when unavailable."""
+        return self._reading("nvmlDeviceGetClockInfo", self.CLOCK_GRAPHICS)
+
+    def set_ceiling(self, mhz):
+        """Cap the graphics clock at mhz; GPU_CLOCK_MAX_MHZ lifts the cap. Raises OSError."""
+        if not self.ready():
+            if self.lib_name and mhz < GPU_CLOCK_MAX_MHZ:
+                raise OSError("NVIDIA management library unavailable")
+            return
+        if mhz >= GPU_CLOCK_MAX_MHZ:
+            rc = self.lib.nvmlDeviceResetGpuLockedClocks(self.handle)
+        else:
+            rc = self.lib.nvmlDeviceSetGpuLockedClocks(self.handle, GPU_LOCK_LOW_MHZ, mhz)
+        if rc != 0:
+            raise OSError(f"NVML error {rc}")
+        self.ceiling = mhz
+
+
+# --- Charger -------------------------------------------------------------------------
+NETLINK_KOBJECT_UEVENT, UEVENT_KERNEL_GROUP = 15, 1
+
+
+def charger_went_offline(uevent):
+    """True if uevent, a kernel uevent message (NUL-separated KEY=value fields), reports a mains
+    supply going offline."""
+    fields = uevent.split(b"\0")
+    return all(f in fields for f in (b"SUBSYSTEM=power_supply", b"POWER_SUPPLY_TYPE=Mains",
+                                     b"POWER_SUPPLY_ONLINE=0"))
 
 
 # --- Controller ----------------------------------------------------------------------
 class Controller:
     def __init__(self):
         self.lock = threading.RLock()
+        self.charger = self._load_charger()
         self.defaults = self._load_defaults()
         self.live = copy.deepcopy(self.defaults)
         self.modes = self._load_modes()   # name -> settings
@@ -489,7 +553,7 @@ class Controller:
         self.hot_samples = 0
         self.last_energy = None   # (energy_uj, time) at the start of the current power interval
         self.pkg_w = None         # package power over the last completed interval
-        self.gpu_power = GpuPower()
+        self.gpu = Gpu()
         self.live_ec = None       # (time, map with EC_LIVE_REGS) shared by status and failsafe
         self.thresholds = None    # (cpu, gpu) band thresholds, verified by the last guard read
         self.lighting = {"lights": UsbLighting("lights", "light-bar", lightbar, validate_lights, show_lights),
@@ -504,6 +568,38 @@ class Controller:
         self.last_down = -math.inf  # time of the last step down
         self.below_since = None     # start of the current loaded stretch below the hold band
         self.temp_state = None      # what it is doing, for the status
+
+    # Charger
+    def _load_charger(self):
+        """{"last_disconnect": when the charger last went offline (Unix time) or None,
+        "watching_since": when this began to be recorded}, kept in STATE_DIR/charger.json."""
+        try:
+            with open(f"{STATE_DIR}/charger.json") as f:
+                c = json.load(f)
+            last = c["last_disconnect"]
+            return {"watching_since": int(c["watching_since"]), "last_disconnect": None if last is None else int(last)}
+        except (OSError, ValueError, KeyError, TypeError):
+            c = {"watching_since": round(time.time()), "last_disconnect": None}
+            write_json("charger.json", c)
+            return c
+
+    def note_disconnect(self):
+        self.charger = dict(self.charger, last_disconnect=round(time.time()))
+        write_json("charger.json", self.charger)
+        log.info("charger went offline")
+
+    def watch_charger(self):
+        """Record each time the charger goes offline, from the kernel's power_supply uevents (a
+        dropout can be shorter than any polling interval)."""
+        sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_KOBJECT_UEVENT)
+        sock.bind((0, UEVENT_KERNEL_GROUP))
+        while True:
+            try:
+                if charger_went_offline(sock.recv(65536)):
+                    self.note_disconnect()
+            except OSError:  # e.g. ENOBUFS after a burst of events; keep watching
+                log.exception("charger watch failed")
+                time.sleep(1)
 
     # Settings files
     def _load_defaults(self):
@@ -531,9 +627,7 @@ class Controller:
                 name = self.validate_mode_name(name)
                 if name in (FACTORY_MODE, DEFAULT_MODE):
                     raise ValueError("reserved name")
-                # Modes saved before temperature control existed get it switched on (as does
-                # defaults.json, through INITIAL_DEFAULTS).
-                modes[name] = self.validate(dict(TEMP_CONTROL_ON, **s))
+                modes[name] = self.validate({**ADDED_SETTINGS, **s})
             except (ValueError, KeyError, TypeError) as e:
                 log.error("ignoring invalid mode %r: %s", name, e)
         return modes
@@ -562,8 +656,9 @@ class Controller:
         self.lighting["keyboard"].set_dark(lid_closed() is True)
         slept = self._slept()
         if slept - self.sleep_clock > 1:
-            log.info("resumed from sleep; re-sending lighting")
+            log.info("resumed from sleep; re-sending lighting and the GPU clock ceiling")
             self.resume_passes = RESUME_PASSES
+            self.gpu.ceiling = None   # the next enforcement pass sends it again
         self.sleep_clock = slept
         force = self.resume_passes > 0
         self.resume_passes = max(0, self.resume_passes - 1)
@@ -579,6 +674,11 @@ class Controller:
         if mhz % 100 or not 1000 <= mhz <= self.cpuinfo_max_mhz():
             raise ValueError(f"max_clock_mhz must be a multiple of 100 in 1000..{self.cpuinfo_max_mhz()}")
         out["max_clock_mhz"] = mhz
+        out["gpu_max_clock_mhz"] = int(s["gpu_max_clock_mhz"])
+        if out["gpu_max_clock_mhz"] % GPU_CLOCK_STEP_MHZ or \
+                not GPU_CLOCK_MIN_MHZ <= out["gpu_max_clock_mhz"] <= GPU_CLOCK_MAX_MHZ:
+            raise ValueError(f"gpu_max_clock_mhz must be a multiple of {GPU_CLOCK_STEP_MHZ} in "
+                             f"{GPU_CLOCK_MIN_MHZ}..{GPU_CLOCK_MAX_MHZ}")
         if not isinstance(s["temp_control"], bool):
             raise ValueError("temp_control must be true or false")
         out["temp_control"] = s["temp_control"]
@@ -620,6 +720,10 @@ class Controller:
             write_text(f"{RAPL}/constraint_1_power_limit_uw", s["pl2_w"] * 1_000_000)
         except OSError as e:
             errors.append(f"power limits: {e}")
+        try:
+            self.gpu.set_ceiling(s["gpu_max_clock_mhz"])
+        except OSError as e:
+            errors.append(f"GPU clock ceiling: {e}")
         if not ec_available():
             errors.append("fan control unavailable: msi-ec debug interface missing")
             return errors
@@ -650,6 +754,8 @@ class Controller:
         window = (read_int(f"{RAPL}/constraint_0_time_window_us") or 0) / 1e6
         if abs(window - s["pl1_window_s"]) > 0.1 * s["pl1_window_s"]:  # hardware rounds it
             out.append("pl1_window_s")
+        if self.gpu.ready() and self.gpu.ceiling != s["gpu_max_clock_mhz"]:
+            out.append("gpu_max_clock_mhz")
         if os.path.isdir(MSI_EC):
             try:
                 ec = read_ec(EC_STATE_REGS)
@@ -821,7 +927,8 @@ class Controller:
         hw["pl1_w"] = (read_int(f"{RAPL}/constraint_0_power_limit_uw") or 0) // 1_000_000
         hw["pl2_w"] = (read_int(f"{RAPL}/constraint_1_power_limit_uw") or 0) // 1_000_000
         hw["pkg_w"] = self.package_power()
-        hw["gpu_w"] = self.gpu_power.watts()
+        hw["gpu_w"] = self.gpu.watts()
+        hw["gpu_mhz"] = self.gpu.clock_mhz()
         hottest = self.read_hottest_c()
         hw["hottest_c"] = round(hottest, 1) if hottest is not None else None
         hw["temp_control"] = self.temp_state  # None while switched off
@@ -886,7 +993,7 @@ class Controller:
             elif cmd != "status":
                 raise ValueError(f"unknown cmd {cmd!r}")
             resp = {"ok": True, "live": self.live, "modes": self.all_modes(), "hw": self.hw_status(),
-                    "failsafe": self.failsafe, "errors": self.errors,
+                    "failsafe": self.failsafe, "errors": self.errors, "charger": self.charger,
                     "keyboard_presets": sorted(keyboard.PRESETS) if keyboard else [],
                     "game_port": {"port": GAME_PORT, "subnet": GAME_SUBNET, "open": game_port_open()}}
             for key, lighting in self.lighting.items():
@@ -927,6 +1034,7 @@ def main():
     controller.set_live(controller.defaults)
     threading.Thread(target=controller.enforce_loop, daemon=True).start()
     threading.Thread(target=controller.govern_loop, daemon=True).start()
+    threading.Thread(target=controller.watch_charger, daemon=True).start()
     serve(controller)
 
 

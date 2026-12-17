@@ -7,6 +7,10 @@ no root needed) and throughput. Fan settings are left as they are, so runs are c
 under the same fan curve. Stops early if the service's thermal failsafe trips or the GPU reaches
 --max-temp. Ctrl+C stops the load and still writes what was recorded.
 
+It also records the service's GPU clock ceiling and CPU package power each second, and ends with
+one line per ceiling that was in force during the run (clock, power and throughput at it). To
+measure the clock-to-power curve, start a long run and move the app's GPU clock ceiling slider.
+
 Needs a Python with CUDA PyTorch, e.g.:
   ~/src/photo-sorter/.venv/bin/python tools/gpu_stress.py OUT.json
 """
@@ -24,6 +28,7 @@ SMI_FIELDS = ["temperature.gpu", "clocks.gr", "power.draw", "utilization.gpu",
               "clocks_event_reasons.sw_power_cap", "clocks_event_reasons.sw_thermal_slowdown",
               "clocks_event_reasons.hw_thermal_slowdown", "clocks_event_reasons.hw_slowdown"]
 REASONS = ["power_cap", "thermal_slowdown", "hw_thermal_slowdown", "hw_slowdown"]
+CEILING_SETTLE_S = 5   # samples this soon after the ceiling changed are left out of its averages
 
 
 def fanctl_status():
@@ -88,6 +93,20 @@ def summarize(samples, stop_reason, args, gpu_name):
     }
 
 
+def by_ceiling(samples):
+    """Per GPU clock ceiling in force during the run, lowest first: seconds measured and mean
+    clock, GPU power and throughput, leaving out CEILING_SETTLE_S after each change."""
+    groups, changed, prev = {}, samples[0]["t"], samples[0]["gpu_ceiling_mhz"]
+    for s in samples:
+        if s["gpu_ceiling_mhz"] != prev:
+            changed, prev = s["t"], s["gpu_ceiling_mhz"]
+        if prev is not None and s["t"] - changed >= CEILING_SETTLE_S and None not in (s["gpu_mhz"], s["gpu_w"]):
+            groups.setdefault(prev, []).append(s)
+    mean = lambda rows, k: round(sum(r[k] for r in rows) / len(rows), 1)
+    return [{"gpu_ceiling_mhz": c, "seconds": len(rows), **{k: mean(rows, k) for k in ("gpu_mhz", "gpu_w", "tflops")}}
+            for c, rows in sorted(groups.items())]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out", nargs="?", help="write samples and summary as JSON here")
@@ -117,7 +136,7 @@ def main():
     load.start()
     last_t, last_flops = t0, 0.0
     print(f"{gpu_name}, {args.dtype} {args.size}x{args.size} matmul, {args.seconds:.0f} s")
-    print("    t   GPU C   MHz      W  TFLOP/s  fan rpm  CPU C  slowdown")
+    print("    t   GPU C   MHz  ceiling      W  TFLOP/s  fan rpm  CPU C  slowdown")
     try:
         while time.time() - t0 < args.seconds:
             time.sleep(max(0.0, 1 - (time.time() - last_t)))
@@ -127,10 +146,12 @@ def main():
             st = fanctl_status()
             hw = st["hw"] if st else {}
             s.update(gpu_rpm=hw.get("gpu_rpm"), gpu_level=hw.get("gpu_level"), cpu_c=hw.get("cpu_temp"),
+                     cpu_w=hw.get("pkg_w"), gpu_ceiling_mhz=st["live"]["gpu_max_clock_mhz"] if st else None,
                      failsafe=st.get("failsafe") if st else None)
             samples.append(s)
             if len(samples) % 5 == 0:
-                print(f"{s['t']:5.0f}  {s['gpu_c']:6.0f}  {s['gpu_mhz']:4.0f}  {s['gpu_w']:5.0f}  {s['tflops']:7.1f}  "
+                print(f"{s['t']:5.0f}  {s['gpu_c']:6.0f}  {s['gpu_mhz']:4.0f}  {s['gpu_ceiling_mhz'] or 0:7d}  "
+                      f"{s['gpu_w']:5.0f}  {s['tflops']:7.1f}  "
                       f"{s['gpu_rpm'] or 0:7d}  {s['cpu_c'] or 0:5d}  {','.join(s['slowdown']) or '-'}", flush=True)
             if s["failsafe"]:
                 stop_reason = f"service failsafe: {s['failsafe']}"
@@ -147,7 +168,11 @@ def main():
     if not samples:
         return
     summary = summarize(samples, stop_reason, args, gpu_name)
-    print(json.dumps(summary, indent=2))
+    summary["by_ceiling"] = by_ceiling(samples)
+    print(json.dumps({k: v for k, v in summary.items() if k != "by_ceiling"}, indent=2))
+    print("ceiling MHz  seconds  clock MHz  GPU W  TFLOP/s")
+    for c in summary["by_ceiling"]:
+        print(f"{c['gpu_ceiling_mhz']:11d}  {c['seconds']:7d}  {c['gpu_mhz']:9.0f}  {c['gpu_w']:5.0f}  {c['tflops']:7.1f}")
     if args.out:
         with open(args.out, "w") as f:
             json.dump({"summary": summary, "fan_settings": fan_settings,

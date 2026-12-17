@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""GT76 Fan Control: desktop UI for gt76-fanctld (fan curves, CPU clock cap, temperatures, light bars,
-keyboard lighting, Gairos game-port firewall rule).
+"""GT76 Fan Control: desktop UI for gt76-fanctld (fan curves, CPU clock cap, GPU clock ceiling,
+temperatures, light bars, keyboard lighting, Gairos game-port firewall rule).
 
 Runs as the normal user; all hardware changes go through the root service's socket.
 """
@@ -10,6 +10,7 @@ import json
 import os
 import socket
 import sys
+import time
 
 from PyQt6.QtCore import QRectF, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QPainter
@@ -22,6 +23,7 @@ from PyQt6.QtWidgets import (
 
 SOCKET_PATH = os.environ.get("FANCTL_SOCKET", "/run/gt76-fanctl.sock")
 CLOCK_MIN_MHZ = 1000
+GPU_CLOCK_MIN_MHZ, GPU_CLOCK_MAX_MHZ, GPU_CLOCK_STEP_MHZ = 1100, 2100, 50   # the service's accepted GPU ceilings
 PL1_MIN_W, PL1_MAX_W = 30, 250   # the service's accepted PL1 range
 TEMP_TARGET_MIN_C, TEMP_TARGET_MAX_C = 60, 94   # the service's accepted temperature targets
 BANDS = 7
@@ -118,6 +120,26 @@ class ScrollTab(QScrollArea):
     def minimumSizeHint(self):
         w = self.widget().minimumSizeHint()
         return QSize(w.width() + self.verticalScrollBar().sizeHint().width(), min(w.height(), 200))
+
+
+POWER_RESET_RECENT_S = 60   # a charger dropout this recent is shown in red
+
+
+def clock_time(t):
+    """Unix time t as local day and time, e.g. 'Wed 16 Dec 22:35:58'."""
+    return time.strftime("%a %d %b %H:%M:%S", time.localtime(t))
+
+
+def elapsed_text(seconds):
+    """A duration in its two largest units, e.g. '42 s', '3 min 05 s', '2 h 10 min', '3 d 4 h'."""
+    s = int(seconds)
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        return f"{s // 60} min {s % 60:02d} s"
+    if s < 86400:
+        return f"{s // 3600} h {s % 3600 // 60:02d} min"
+    return f"{s // 86400} d {s % 86400 // 3600} h"
 
 
 def pl1_for_clock(mhz):
@@ -537,7 +559,7 @@ class Window(QMainWindow):
         for col, (key, title) in enumerate([("cpu_temp", "CPU temp"), ("gpu_temp", "GPU temp"),
                                              ("cpu_fan", "CPU fan"), ("gpu_fan", "GPU fan"),
                                              ("clock", "CPU clock"), ("power", "CPU power"),
-                                             ("gpu_power", "GPU power")]):
+                                             ("gpu_clock", "GPU clock"), ("gpu_power", "GPU power")]):
             t = QLabel(f"<small>{title}</small>")
             v = QLabel("–")
             v.setFont(big)
@@ -567,7 +589,7 @@ class Window(QMainWindow):
         m.addWidget(self.mode_label, 1, 0, 1, 4)
         layout.addWidget(self.modes_box)
 
-        # Clock cap and sustained power limit
+        # CPU clock cap, GPU clock ceiling and sustained CPU power limit
         clock = QFrame()
         clock.setFrameShape(QFrame.Shape.StyledPanel)
         h = QGridLayout(clock)
@@ -581,7 +603,19 @@ class Window(QMainWindow):
         self.clock_slider.valueChanged.connect(self.update_clock_label)
         h.addWidget(self.clock_slider, 0, 1)
         h.addWidget(self.clock_label, 0, 2)
-        h.addWidget(QLabel("Max sustained power (PL1):"), 1, 0)
+        h.addWidget(QLabel("GPU clock ceiling:"), 1, 0)
+        self.gpu_clock_slider = QSlider(Qt.Orientation.Horizontal)
+        self.gpu_clock_slider.setRange(GPU_CLOCK_MIN_MHZ // GPU_CLOCK_STEP_MHZ, GPU_CLOCK_MAX_MHZ // GPU_CLOCK_STEP_MHZ)
+        self.gpu_clock_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.gpu_clock_slider.setTickInterval(200 // GPU_CLOCK_STEP_MHZ)
+        self.gpu_clock_slider.setToolTip("Caps the graphics card's clock and with it its power draw (this card "
+                                         "accepts no power limit): about 94 W at 1100 MHz, 187 W with no "
+                                         "ceiling. All the way right, there is no ceiling.")
+        self.gpu_clock_label = QLabel()
+        self.gpu_clock_slider.valueChanged.connect(self.update_clock_label)
+        h.addWidget(self.gpu_clock_slider, 1, 1)
+        h.addWidget(self.gpu_clock_label, 1, 2)
+        h.addWidget(QLabel("Max sustained power (PL1):"), 2, 0)
         power = QHBoxLayout()
         self.pl1_spin = QSpinBox()
         self.pl1_spin.setRange(PL1_MIN_W, PL1_MAX_W)
@@ -597,7 +631,7 @@ class Window(QMainWindow):
         power.addWidget(self.pl1_spin)
         power.addWidget(self.pl1_auto)
         power.addStretch()
-        h.addLayout(power, 1, 1)
+        h.addLayout(power, 2, 1)
         self.temp_control = QCheckBox("Temperature control:")
         self.temp_control.setToolTip(
             "Instead of a fixed clock, move the clock cap (all cores) in 0.1 GHz steps to keep the hottest core "
@@ -618,15 +652,26 @@ class Window(QMainWindow):
                   self.min_clock):
             temp.addWidget(w)
         temp.addStretch()
-        h.addWidget(self.temp_control, 2, 0)
-        h.addLayout(temp, 2, 1)
+        h.addWidget(self.temp_control, 3, 0)
+        h.addLayout(temp, 3, 1)
         self.temp_status = QLabel()
-        h.addWidget(self.temp_status, 3, 1)
+        h.addWidget(self.temp_status, 4, 1)
         self.clock_apply = QPushButton("Apply clock && power")
         self.clock_apply.clicked.connect(self.apply_clock)
-        h.addWidget(self.clock_apply, 0, 3, 4, 1)
+        h.addWidget(self.clock_apply, 0, 3, 5, 1)
         h.setColumnStretch(1, 1)
         layout.addWidget(clock)
+
+        # Power supply: when the charger last dropped out
+        supply = QGroupBox("Power supply")
+        s = QHBoxLayout(supply)
+        s.addWidget(QLabel("Last power reset:"))
+        self.power_reset = QLabel("–")
+        self.power_reset.setToolTip("When the charger last went offline and the laptop fell back to its "
+                                    "battery. Shown in red for the first minute afterwards.")
+        s.addWidget(self.power_reset)
+        s.addStretch()
+        layout.addWidget(supply)
 
         # Fan curves
         fans = QGroupBox("Fan curves (fan speed % per temperature band)")
@@ -676,6 +721,8 @@ class Window(QMainWindow):
     def update_clock_label(self):
         mhz = self.clock_slider.value() * 100
         self.clock_label.setText(f"{mhz / 1000:.1f} GHz")
+        gpu_mhz = self.gpu_clock_slider.value() * GPU_CLOCK_STEP_MHZ
+        self.gpu_clock_label.setText("no ceiling" if gpu_mhz == GPU_CLOCK_MAX_MHZ else f"{gpu_mhz} MHz")
         self.pl1_spin.setEnabled(not self.pl1_auto.isChecked())
         if self.pl1_auto.isChecked():
             self.pl1_spin.setValue(pl1_for_clock(mhz))
@@ -690,6 +737,7 @@ class Window(QMainWindow):
 
     def load_controls(self, live):
         self.clock_slider.setValue(live["max_clock_mhz"] // 100)
+        self.gpu_clock_slider.setValue(live["gpu_max_clock_mhz"] // GPU_CLOCK_STEP_MHZ)
         self.pl1_auto.setChecked(live["pl1_w"] == pl1_for_clock(live["max_clock_mhz"]))
         self.pl1_spin.setValue(live["pl1_w"])
         self.temp_control.setChecked(live["temp_control"])
@@ -713,7 +761,8 @@ class Window(QMainWindow):
                 if s["fan_mode"] == "advanced" else "fans: auto")
         clock = (f"{s['min_clock_mhz'] / 1000:.1f}–{s['max_clock_mhz'] / 1000:.1f} GHz holding "
                  f"{s['temp_target_c']} °C" if s["temp_control"] else f"{s['max_clock_mhz'] / 1000:.1f} GHz cap")
-        return f"{clock}, PL1 {s['pl1_w']} W, {fans}"
+        gpu = f", GPU up to {s['gpu_max_clock_mhz']} MHz" if s["gpu_max_clock_mhz"] < GPU_CLOCK_MAX_MHZ else ""
+        return f"{clock}, PL1 {s['pl1_w']} W{gpu}, {fans}"
 
     def send(self, req, done=None):
         try:
@@ -727,7 +776,8 @@ class Window(QMainWindow):
         return True
 
     def clock_settings(self):
-        return {"max_clock_mhz": self.clock_slider.value() * 100, "pl1_w": self.pl1_spin.value(),
+        return {"max_clock_mhz": self.clock_slider.value() * 100,
+                "gpu_max_clock_mhz": self.gpu_clock_slider.value() * GPU_CLOCK_STEP_MHZ, "pl1_w": self.pl1_spin.value(),
                 "temp_control": self.temp_control.isChecked(), "temp_target_c": self.temp_target.value(),
                 "min_clock_mhz": round(self.min_clock.value() * 10) * 100}
 
@@ -832,6 +882,16 @@ class Window(QMainWindow):
                                 else "Modes (active: unsaved settings)")
         self.show_mode()
 
+    def show_power_reset(self, charger):
+        last = charger["last_disconnect"]
+        if last is None:
+            text, recent = f"none since {clock_time(charger['watching_since'])}", False
+        else:
+            elapsed = max(0, time.time() - last)
+            text, recent = f"{clock_time(last)} ({elapsed_text(elapsed)} ago)", elapsed < POWER_RESET_RECENT_S
+        self.power_reset.setText(text)
+        self.power_reset.setStyleSheet("color: #c0392b; font-weight: bold" if recent else "")
+
     def show_status(self):
         st, hw = self.status, self.status["hw"]
         r = self.readouts
@@ -849,12 +909,14 @@ class Window(QMainWindow):
         avg = f"{hw['avg_mhz'] / 1000:.2f}" if hw.get("avg_mhz") else "–"
         r["clock"].setText(f"{avg} / {hw['max_clock_mhz'] / 1000:.1f} GHz")
         r["power"].setText(f"{hw['pkg_w']:.0f} W" if hw.get("pkg_w") is not None else "–")
+        r["gpu_clock"].setText(f"{hw['gpu_mhz']} MHz" if hw.get("gpu_mhz") is not None else "–")
         r["gpu_power"].setText(f"{hw['gpu_w']:.0f} W" if hw.get("gpu_w") is not None else "–")
         hottest = f"{hw['hottest_c']:.0f} °C" if hw.get("hottest_c") is not None else "–"
         self.temp_status.setText(
             f"<small>Hottest core {hottest}, clock cap {hw['max_clock_mhz'] / 1000:.1f} GHz: "
             f"{hw['temp_control']}</small>" if hw.get("temp_control")
             else f"<small>Hottest core {hottest}; temperature control off</small>")
+        self.show_power_reset(st["charger"])
         self.show_modes(st)
         self.lights_tab.show_status(st)
         self.keyboard_tab.show_status(st)

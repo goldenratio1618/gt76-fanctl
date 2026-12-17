@@ -13,11 +13,16 @@ affiliated with MSI.
 - **Temperature control** (on or off per mode): instead of a fixed cap, the service moves the cap
   in 0.1 GHz steps to keep the hottest core near a target temperature, between a floor you set
   and the slider (which becomes the ceiling). See [Temperature control](#temperature-control).
+- **GPU clock ceiling**: a second slider (1100 to 2100 MHz in 50 MHz steps) caps the graphics
+  card's clock, and with it its power draw. All the way right there is no ceiling.
 - **Power limit**: set the sustained package power limit (PL1) separately, or tick **Auto** to set
   it a little above the full-AVX draw measured at the chosen clock, so it binds only for
   unusually heavy loads. A lower PL1 caps temperature and noise under heavy vector loads while
   lighter work still runs at the full clock.
 - **Live readings**: CPU and GPU temperature, fan RPM and fan level, average clock, CPU package power and GPU power (read through NVIDIA's NVML library, about 2.5 ms per reading while the app is open).
+- **Last power reset**: when the charger last went offline and the laptop fell back to its
+  battery, with the time since, in red for the first minute. The service records it from the
+  kernel's power-supply events (also while the app is closed) in `/etc/gt76-fanctl/charger.json`.
 - **Modes**: load, save and delete named settings (e.g. a quieter "travel" mode) from the **Modes**
   row, which also shows which mode is active. Two are built in: **factory** (read-only) and
   **default**, which is applied at every boot (save over it to change the boot settings). Saved
@@ -232,6 +237,33 @@ python3 tools/keyboard.py off
    (`results/post-repaste/`), 5-minute runs settled at 76 / 81 / 84 / 89 / 93 °C at
    3.8–4.2 GHz with no throttling. `tools/compare_sweeps.py` charts two sweeps side by side.
 3. Save it as a mode (**Save current as…**); pick **default** to apply it at every boot.
+
+## GPU clock ceiling
+
+This card refuses a power limit (`nvidia-smi -pl`: "not supported"), but it accepts a ceiling on
+its graphics clock, which caps its power. The service sets it through NVML's locked clock range
+(what `nvidia-smi -lgc` sets) and it is saved per mode like the other settings. NVML can't report
+the range in force, so the service sends it at start, when it changes, after a resume from sleep
+and whenever NVML had to be re-initialized; a range set by hand with `nvidia-smi` goes unnoticed
+until then.
+
+Measured at 100 % utilisation with `tools/gpu_stress.py --dtype fp32` while moving the slider
+(`results/gpu-clock-ceiling/sweep.json`); idle with four displays attached the card draws about
+42 W:
+
+| Ceiling | Clock reached | GPU power | Throughput |
+|---|---|---|---|
+| 1100 MHz or lower | about 1090 MHz | 94 W | 6.0 TFLOP/s |
+| 1200 MHz | 1200 MHz | 103 W | 6.4 TFLOP/s |
+| 1300 MHz | 1290 MHz | 123 W | 7.2 TFLOP/s |
+| 1500 MHz | 1500 MHz | 156 W | 8.2 TFLOP/s |
+| 1700 MHz or higher, or none | about 1685 MHz | 187 W | 9.2 TFLOP/s |
+
+Ceilings below 1100 MHz change nothing further, so the setting starts there. Under this load
+the card reaches its power limit near 1685 MHz; a lighter load can clock higher, which is why
+the top of the range (no ceiling) stays at the card's 2100 MHz maximum. To repeat the
+measurement, start a long `tools/gpu_stress.py` run, move the slider, and read the per-ceiling
+lines it prints at the end.
 
 ## GPU heat-soak test
 

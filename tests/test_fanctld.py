@@ -105,6 +105,7 @@ class FanctldTest(unittest.TestCase):
     def test_validate_rejects_bad_settings(self):
         good = dict(self.m.INITIAL_DEFAULTS)
         for bad in ({"max_clock_mhz": 3950}, {"max_clock_mhz": 900}, {"max_clock_mhz": 5400},
+                    {"gpu_max_clock_mhz": 1225}, {"gpu_max_clock_mhz": 1050}, {"gpu_max_clock_mhz": 2150},
                     {"pl1_w": 200, "pl2_w": 150}, {"pl1_window_s": 0}, {"fan_mode": "turbo"},
                     {"cpu_curve": [20] * 6}, {"gpu_curve": [20] * 6 + [101]}):
             with self.assertRaises(ValueError, msg=bad):
@@ -226,6 +227,22 @@ class FanctldTest(unittest.TestCase):
             json.dump({"factory": self.m.INITIAL_DEFAULTS, "quiet": self.m.INITIAL_DEFAULTS}, f)
         self.assertEqual(list(self.m.Controller().modes), ["quiet"])
 
+    def test_charger_disconnects_recorded(self):
+        event = lambda online: (b"change@/devices/LNXSYSTM:00/ACPI0003:00/power_supply/ADP1\0ACTION=change\0"
+                                b"SUBSYSTEM=power_supply\0POWER_SUPPLY_NAME=ADP1\0POWER_SUPPLY_TYPE=Mains\0"
+                                b"POWER_SUPPLY_ONLINE=" + online + b"\0SEQNUM=9\0")
+        self.assertTrue(self.m.charger_went_offline(event(b"0")))
+        self.assertFalse(self.m.charger_went_offline(event(b"1")))
+        self.assertFalse(self.m.charger_went_offline(   # the battery reports no "online"
+            b"change@/x\0SUBSYSTEM=power_supply\0POWER_SUPPLY_TYPE=Battery\0POWER_SUPPLY_STATUS=Discharging\0"))
+        charger = self.c.handle({"cmd": "status"})["charger"]
+        self.assertIsNone(charger["last_disconnect"])
+        self.assertAlmostEqual(charger["watching_since"], time.time(), delta=60)
+        self.c.note_disconnect()
+        after = self.m.Controller().charger   # a restarted service still knows
+        self.assertAlmostEqual(after["last_disconnect"], time.time(), delta=5)
+        self.assertEqual(after["watching_since"], charger["watching_since"])
+
     def test_status_readings(self):
         hw = self.c.handle({"cmd": "status"})["hw"]
         self.assertEqual((hw["cpu_temp"], hw["gpu_temp"]), (45, 47))
@@ -233,6 +250,7 @@ class FanctldTest(unittest.TestCase):
         self.assertEqual(hw["fan_mode"], "auto")
         self.assertEqual(hw["cpu_thresholds"], [50, 61, 68, 75, 80, 90])
         self.assertIsNone(hw["gpu_w"])
+        self.assertIsNone(hw["gpu_mhz"])
 
     def test_cpu_power_steady_with_several_clients(self):
         rapl = f"{self.root}/sys/class/powercap/intel-rapl:0"
@@ -251,12 +269,58 @@ class FanctldTest(unittest.TestCase):
         readings = [status_at(100.0 + i * 0.5 + d) for i in range(1, 7) for d in (0, 0.05)]
         self.assertEqual(readings, [80.0] * 12)       # the second client never gets None
 
-    def test_gpu_power_missing_library_retried_later(self):
-        g = self.m.GpuPower("libnot-there.so")
+    def test_gpu_missing_library_retried_later(self):
+        g = self.m.Gpu("libnot-there.so")
         self.assertIsNone(g.watts())
         failed_at = g.failed_at
         self.assertIsNone(g.watts())
         self.assertEqual(g.failed_at, failed_at)  # not retried within RETRY_S
+        with self.assertRaises(OSError):
+            g.set_ceiling(1200)
+        g.set_ceiling(self.m.GPU_CLOCK_MAX_MHZ)   # no ceiling wanted: nothing to do without the library
+
+    def fake_nvml(self, rc=0):
+        """Give the controller a stand-in for NVML; returns the list of clock-range calls made."""
+        calls = []
+
+        class Nvml:
+            def nvmlDeviceSetGpuLockedClocks(self, handle, low, high):
+                calls.append((low, high))
+                return rc
+
+            def nvmlDeviceResetGpuLockedClocks(self, handle):
+                calls.append("reset")
+                return rc
+
+            def nvmlDeviceGetClockInfo(self, handle, kind, ref):
+                ref._obj.value = 1110
+                return 0
+
+            def nvmlDeviceGetPowerUsage(self, handle, ref):
+                ref._obj.value = 91500
+                return 0
+        self.c.gpu.lib_name, self.c.gpu.lib, self.c.gpu.handle = "fake", Nvml(), object()
+        return calls
+
+    def test_gpu_clock_ceiling_set_resent_and_lifted(self):
+        calls = self.fake_nvml()
+        st = self.c.handle({"cmd": "apply", "settings": {"gpu_max_clock_mhz": 1200}})
+        self.assertEqual((calls, st["errors"]), ([(300, 1200)], []))
+        self.c.enforce_once()
+        self.assertEqual(calls, [(300, 1200)])           # in force: not sent again
+        slept = self.c.sleep_clock
+        self.c._slept = lambda: slept + 30               # 30 s asleep
+        self.c.lighting_pass()
+        self.c.enforce_once()
+        self.assertEqual(calls, [(300, 1200)] * 2)       # sent again after a resume
+        hw = self.c.handle({"cmd": "load_mode", "name": "factory"})["hw"]
+        self.assertEqual(calls[-1], "reset")             # the top of the range lifts the ceiling
+        self.assertEqual((hw["gpu_mhz"], hw["gpu_w"]), (1110, 91.5))
+
+    def test_gpu_clock_ceiling_refused_is_reported(self):
+        self.fake_nvml(rc=3)
+        st = self.c.handle({"cmd": "apply", "settings": {"gpu_max_clock_mhz": 1200}})
+        self.assertEqual(st["errors"], ["GPU clock ceiling: NVML error 3"])
 
     def fake_lights(self):
         """Replace the USB light-bar controller with a recorder; returns the list of shows."""
@@ -534,8 +598,9 @@ open({rules!r}, "w").write(text)
         # Off, the floor isn't used, so it may sit above the cap
         self.c.validate(dict(good, temp_control=False, min_clock_mhz=4000, max_clock_mhz=3900))
 
-    def test_settings_saved_before_temp_control_get_it_on(self):
-        old = {k: v for k, v in self.m.INITIAL_DEFAULTS.items() if k not in self.m.TEMP_CONTROL_ON}
+    def test_settings_saved_before_later_additions_load(self):
+        """Files saved before temperature control and the GPU clock ceiling existed: on, and no ceiling."""
+        old = {k: v for k, v in self.m.INITIAL_DEFAULTS.items() if k not in self.m.ADDED_SETTINGS}
         os.makedirs(f"{self.root}/etc", exist_ok=True)
         for name, data in (("defaults.json", dict(old, max_clock_mhz=4400)),
                            ("modes.json", {"travel": dict(old, max_clock_mhz=3700)})):
@@ -543,7 +608,7 @@ open({rules!r}, "w").write(text)
                 json.dump(data, f)
         c = self.m.Controller()
         for s in (c.defaults, c.modes["travel"]):
-            self.assertEqual({k: s[k] for k in self.m.TEMP_CONTROL_ON}, self.m.TEMP_CONTROL_ON)
+            self.assertEqual({k: s[k] for k in self.m.ADDED_SETTINGS}, self.m.ADDED_SETTINGS)
         self.assertEqual(c.modes["travel"]["max_clock_mhz"], 3700)
         self.assertFalse(c.all_modes()["factory"]["temp_control"])
 
